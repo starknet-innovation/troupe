@@ -1,11 +1,9 @@
 package doctor
 
 import (
-	"encoding/base64"
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 )
@@ -18,20 +16,13 @@ func ready(t *testing.T) Host {
 	if err := os.WriteFile(filepath.Join(dir, "kvm"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// sbx's sign-in store, signed in as jane: entries named by their key in base64.
-	auth := filepath.Join(dir, "sandboxes-auth")
-	for _, key := range []string{"docker/auth/hub/jane", "docker/auth/metadata/hub/default"} {
-		if err := os.MkdirAll(filepath.Join(auth, base64.StdEncoding.EncodeToString([]byte(key))), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
 	answers := map[string]string{
 		"systemctl --version":                         "systemd 259 (259.5-0ubuntu3.4)\n+PAM\n",
 		"systemd-creds --version":                     "systemd 259 (259.5-0ubuntu3.4)\n",
 		"systemd-analyze has-tpm2 --quiet":            "",
 		"docker version --format {{.Server.Version}}": "29.9.0\n",
 		"docker buildx version":                       "github.com/docker/buildx v0.38.0\n",
-		"dpkg-query -W -f=${Version} docker-sbx":      "0.48.0-1~ubuntu.26.04~resolute",
+		"/usr/bin/msb --version":                      "msb 0.8.5\n",
 	}
 	return Host{
 		Arch: "amd64", KVM: filepath.Join(dir, "kvm"),
@@ -42,9 +33,9 @@ func ready(t *testing.T) Host {
 			}
 			return out, nil
 		},
-		LookPath: func(string) (string, error) { return "/usr/bin/sudo", nil },
+		LookPath: func(name string) (string, error) { return "/usr/bin/" + filepath.Base(name), nil },
 		Units:    func() error { return nil },
-		SignAuth: auth,
+		Msb:      "msb",
 	}
 }
 
@@ -63,7 +54,7 @@ func TestAReadyMachinePassesEveryCheck(t *testing.T) {
 			t.Errorf("%s: %d %s", l.Name, l.Level, l.Message)
 		}
 	}
-	if len(lines) != 9 || Failed(lines) {
+	if len(lines) != 8 || Failed(lines) {
 		t.Fatalf("lines %v", lines)
 	}
 }
@@ -114,8 +105,8 @@ func TestMissingSoftwareWarns(t *testing.T) {
 		"no systemd":     {"systemd", "systemctl --version", ""},
 		"no Docker":      {"docker", "docker version --format {{.Server.Version}}", ""},
 		"no buildx":      {"docker", "docker buildx version", ""},
-		"no sbx package": {"sbx", "dpkg-query -W -f=${Version} docker-sbx", ""},
-		"old sbx":        {"sbx", "dpkg-query -W -f=${Version} docker-sbx", "0.47.2-1~ubuntu.26.04"},
+		"a broken msb":   {"msb", "/usr/bin/msb --version", ""},
+		"no msb version": {"msb", "/usr/bin/msb --version", "usage: msb\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := ready(t)
@@ -137,35 +128,21 @@ func TestMissingSoftwareWarns(t *testing.T) {
 	}
 	h := ready(t)
 	h.LookPath = func(string) (string, error) { return "", errors.New("not found") }
-	if got := levels(Check(h)); got["sudo"] != Warn || got["sbx"] != Warn {
-		t.Fatalf("no sudo, no sbx: %v", got)
+	if got := levels(Check(h)); got["sudo"] != Warn || got["msb"] != Warn {
+		t.Fatalf("no sudo, no msb: %v", got)
 	}
 	h = ready(t)
-	h.Units = func() error { return errors.New("sbx-daemon.service is not installed: run the installer again") }
-	if lines := Check(h); levels(lines)["units"] != Warn || !strings.Contains(lines[8].Message, "run the installer again") {
-		t.Fatalf("units: %v", lines)
+	h.Retired = filepath.Join(t.TempDir(), "hermes-gateway@.service")
+	if lines := Check(h); levels(lines)["units"] != OK {
+		t.Fatalf("no retired unit: %v", lines)
 	}
-}
-
-// Signed out, sbx refuses every sandbox command and troupe's daemon unit cannot start: that asks
-// for sbx login. Only a docker/auth/hub/ACCOUNT entry counts as signed in.
-func TestSignedOutAsksForSbxLogin(t *testing.T) {
-	for name, signOut := range map[string]func(h *Host){
-		"no store":       func(h *Host) { h.SignAuth = filepath.Join(t.TempDir(), "missing") },
-		"an empty store": func(h *Host) { h.SignAuth = t.TempDir() },
-		"only the metadata": func(h *Host) {
-			os.RemoveAll(filepath.Join(h.SignAuth, base64.StdEncoding.EncodeToString([]byte("docker/auth/hub/jane"))))
-		},
-		"an unreadable name": func(h *Host) { h.SignAuth = t.TempDir(); os.Mkdir(filepath.Join(h.SignAuth, "not base64!"), 0o700) },
-	} {
-		t.Run(name, func(t *testing.T) {
-			h := ready(t)
-			signOut(&h)
-			lines := Check(h)
-			if levels(lines)["sign-in"] != Warn || Failed(lines) || !strings.Contains(lines[6].Message, "sbx login") {
-				t.Fatalf("%v", lines)
-			}
-		})
+	os.WriteFile(h.Retired, nil, 0o644)
+	if lines := Check(h); levels(lines)["units"] != Note || !strings.Contains(lines[7].Message, "hermes-gateway@.service is an earlier troupe's") {
+		t.Fatalf("a retired unit: %v", lines)
+	}
+	h.Units = func() error { return errors.New("hermes-vm@.service is not installed: run the installer again") }
+	if lines := Check(h); levels(lines)["units"] != Warn || !strings.Contains(lines[7].Message, "run the installer again") {
+		t.Fatalf("units: %v", lines)
 	}
 }
 
@@ -198,23 +175,6 @@ func TestKeysLineNamesMissingTPMLibraries(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// On a desktop whose keyring runs, sbx may keep its sign-in there, out of troupe's sight: a
-// note, so a signed-in user is never blocked.
-func TestARunningKeyringMakesSignInANote(t *testing.T) {
-	h := ready(t)
-	h.SignAuth = t.TempDir()
-	run := h.Run
-	h.Run = func(program string, args ...string) (string, error) {
-		if program == "busctl" && slices.Contains(args, "org.freedesktop.secrets") {
-			return "b true\n", nil
-		}
-		return run(program, args...)
-	}
-	if got := levels(Check(h)); got["sign-in"] != Note {
-		t.Fatalf("%v", got)
 	}
 }
 
@@ -281,16 +241,11 @@ func TestAnOlderSystemdIsANote(t *testing.T) {
 	}
 }
 
-// The doctor never runs sbx: before the sandboxd probe, an sbx command can start a daemon of its
-// own, outside troupe's unit.
-func TestTheDoctorNeverRunsSbx(t *testing.T) {
-	h := ready(t)
-	run := h.Run
-	h.Run = func(program string, args ...string) (string, error) {
-		if program == "sbx" {
-			t.Fatalf("ran sbx %v", args)
+// The msb line says what it could tell and what only a VM can: the TLS bypass is create's check.
+func TestTheMsbLineNamesTheVersionAndLeavesTheBypassToCreate(t *testing.T) {
+	for _, l := range Check(ready(t)) {
+		if l.Name == "msb" && (l.Level != OK || !strings.Contains(l.Message, "msb 0.8.5") || !strings.Contains(l.Message, "create checks")) {
+			t.Fatalf("%+v", l)
 		}
-		return run(program, args...)
 	}
-	Check(h)
 }

@@ -1,7 +1,6 @@
 // Package published turns a published agent kit into what troupe needs on the host: it resolves
 // a kit's latest version to that version's own tag, keeps the kit's label and its
-// /usr/share/troupe/ files in troupe's data folder (laid out like a local kit folder, so the rest
-// of troupe reads it unchanged), and writes a new agent's folder on that kit.
+// /usr/share/troupe/ files in troupe's data folder, and writes a new agent's folder on that kit.
 //
 // The kit is the publisher's, read through the operator's Docker: its files are read from a tar
 // stream with a size cap, as plain files and folders only.
@@ -27,13 +26,12 @@ import (
 	"unicode"
 
 	"github.com/starknet-innovation/troupe/internal/registry"
-	"github.com/starknet-innovation/troupe/internal/sbx"
 )
 
 // Image is one published kit version, pinned.
 type Image struct {
 	Reference string // REGISTRY/TYPE:VERSION
-	Type      string // the repository's last component: sbx names the kit after it
+	Type      string // the repository's last component
 	Version   string // the image's org.opencontainers.image.version label
 	Hermes    string // the image's org.host.hermes.version label: the Hermes version
 }
@@ -166,8 +164,7 @@ func (d Docker) LoggedIn(ctx context.Context, host string) bool {
 }
 
 // Public reports whether anyone can read the kit at reference, without a login: Docker reads its
-// manifest with an empty configuration, so no stored credential is used. sbx and its daemon
-// read a public kit without one too (measured with sbx 0.50.1), so no token is needed.
+// manifest with an empty configuration, so no stored credential is used.
 func (d Docker) Public(ctx context.Context, reference string) bool {
 	empty, err := os.MkdirTemp("", "troupe-docker-")
 	if err != nil {
@@ -202,10 +199,8 @@ func (d Docker) Extract(ctx context.Context, data string, img Image) (string, er
 		if kept.Reference != img.Reference {
 			return "", fmt.Errorf("%s holds %s, not %s", folder, kept.Reference, img.Reference)
 		}
-		// A folder kept before kits carried a label serves the agents already on it (reset,
-		// resize, secret), never a new create or an upgrade: that kit is as old as it was.
-		if kept.Format == 0 {
-			return "", decodeForError(img.Reference, ErrNoLabel)
+		if kept.Format != Format {
+			return "", decodeForError(img.Reference, ErrOldFormat)
 		}
 		return folder, nil
 	}
@@ -351,8 +346,17 @@ func ReadDefaults(folder string) (Defaults, error) {
 	return d, nil
 }
 
+// The largest sizes troupe takes, from a kit or a flag: past any machine, and small enough that
+// no sum of them overflows.
+const (
+	MaxCPUs      = 1024
+	MaxMemoryGiB = 1 << 16
+	MaxDiskGiB   = 1 << 20
+)
+
 func (d Defaults) check() error {
-	if d.CPUs < 1 || d.MemoryGiB < 1 || d.RootGiB < 1 || d.DockerGiB < 0 {
+	if d.CPUs < 1 || d.MemoryGiB < 1 || d.RootGiB < 1 || d.DockerGiB < 0 ||
+		d.CPUs > MaxCPUs || d.MemoryGiB > MaxMemoryGiB || d.RootGiB > MaxDiskGiB || d.DockerGiB > MaxDiskGiB {
 		return errors.New("malformed defaults")
 	}
 	return nil
@@ -415,43 +419,26 @@ func checkSettings(settings []Setting) error {
 	return nil
 }
 
-// Native is one native service an agent's sbxenv declares: the binding's domains and the
-// command sandboxd runs to decrypt the key.
-type Native struct {
-	Name, Command string
-	Domains       []string
-}
-
-// Agent is what a new published agent's folder holds.
+// Agent is what a new agent's folder holds.
 type Agent struct {
-	Name        string // the ID: the sandbox's name, the folders', the keys'
+	Name        string // the ID: the VM's name, the folders', the keys'
 	DisplayName string // the name people read, as given
 	Image       Image
 	Sizes       Defaults
 	Soul        []byte // the agent's SOUL.md; empty leaves Hermes's own default
-	Natives     []Native
 	Created     time.Time
 	// Env is the agent's .env (its settings, never a key); empty writes a comment only.
 	Env []byte
 	// SlackEnv is the agent's own Slack settings (workspace, boundary channels), kept in its
 	// folder and never built into its image; empty means the agent has no Slack.
 	SlackEnv []byte
-	// Services are the placeholder services the agent was given keys for: only these are wired.
+	// Services are the kit's services the agent was given keys for: only these are declared to
+	// its VM.
 	Services []string
 	// Avatar is the agent's profile picture and its extension (png or jpg); empty means none.
 	Avatar    []byte
 	AvatarExt string
-	// Backend is what runs the agent's VM: "" for Docker Sandbox, sbx.Microsandbox for
-	// microsandbox. It is recorded in source.json and never changes.
-	Backend string
 }
-
-// The build frontends every published agent's mixin uses, as the kits do.
-const (
-	kitSyntax        = "docker/sandbox-kit:3"
-	dockerfileSyntax = "docker/dockerfile:1.7"
-	busybox          = "docker.io/library/busybox:1.37"
-)
 
 // Write creates data/agents/NAME for a new agent and returns it; it refuses a folder already
 // there. The folder is written aside and renamed into place, so a failure leaves none.
@@ -468,59 +455,8 @@ func Write(data string, a Agent) (string, error) {
 		return "", err
 	}
 	defer os.RemoveAll(staging)
-	var env strings.Builder
-	fmt.Fprintf(&env, "schemaVersion: \"1\"\nname: %s\nagent: %s\n\nkits:\n  - %q\n  - \".\"\n\n", a.Name, a.Image.Type, a.Image.Reference)
-	env.WriteString("env:\n  HERMES_WRITE_SAFE_ROOT: \"/home/agent/.hermes:/home/agent/workspace\"\n\n")
-	fmt.Fprintf(&env, "sandboxOptions:\n  skills: \"off\"\n  cpus: %d\n  memory: %dg\n", a.Sizes.CPUs, a.Sizes.MemoryGiB)
-	if len(a.Natives) > 0 {
-		env.WriteString("\nbindings:\n")
-		for _, n := range a.Natives {
-			fmt.Fprintf(&env, "  %s:\n    apiKey:\n      domains:\n", n.Name)
-			for _, domain := range n.Domains {
-				fmt.Fprintf(&env, "        - %s\n", domain)
-			}
-		}
-		env.WriteString("\nsecrets:\n")
-		for _, n := range a.Natives {
-			fmt.Fprintf(&env, "  %s:\n    command: %s\n    refresh: %s\n", n.Name, n.Command, sbx.KeyRefresh)
-		}
-	}
-	services := a.Services
-	if services == nil {
-		services = []string{}
-	}
-	source, err := json.MarshalIndent(map[string]any{"reference": a.Image.Reference, "type": a.Image.Type,
-		"version": a.Image.Version, "created_at": a.Created.UTC().Format(time.RFC3339), "display_name": a.DisplayName,
-		"services": services}, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	if a.Backend != "" {
-		source, err = json.MarshalIndent(map[string]any{"reference": a.Image.Reference, "type": a.Image.Type,
-			"version": a.Image.Version, "created_at": a.Created.UTC().Format(time.RFC3339), "display_name": a.DisplayName,
-			"services": services, "backend": a.Backend}, "", "  ")
-		if err != nil {
-			return "", err
-		}
-	}
 	files := map[string]string{
-		"sbxenv.yaml": env.String(),
-		a.Name + ".yaml": fmt.Sprintf("# syntax=%s\n# %s on the published %s kit, written by troupe: only who the agent is.\n"+
-			"schemaVersion: \"3\"\nkind: mixin\ndisplayName: %s\ndescription: \"%s's identity on the %s kit\"\n"+
-			"version: \"1.0.0\"\nprovides: [\"%s@1.0.0\"]\nrequires: [\"%s\"]\n",
-			kitSyntax, a.Name, a.Image.Type, a.Name, a.Name, a.Image.Type, a.Name, a.Image.Type),
-		a.Name + ".dockerfile": fmt.Sprintf("# syntax=%s\n\n# The agent's seeds, owned by the agent and private to it, on an empty image.\n"+
-			"FROM %s AS build\nCOPY files/home/ /out/home/agent/\n"+
-			"RUN chown -R 1000:1000 /out/home/agent \\\n && find /out/home/agent/.hermes -type d -exec chmod 700 {} + \\\n"+
-			" && find /out/home/agent/.hermes -type f -exec chmod 600 {} +\n\nFROM scratch\nCOPY --from=build /out/ /\n",
-			dockerfileSyntax, busybox),
-		".dockerignore":           ".dockerignore\nsbxenv.yaml\nstorage.env\nsource.json\nslack.env\n",
-		"storage.env":             fmt.Sprintf("DOCKER_SANDBOXES_ROOT_SIZE=%dg\n", a.Sizes.RootGiB),
-		"source.json":             string(source) + "\n",
-		"files/home/.hermes/.env": "# The agent's settings, written by troupe. Keys are never here: sandboxd injects them.\n",
-	}
-	if a.Sizes.DockerGiB > 0 {
-		files["storage.env"] += fmt.Sprintf("DOCKER_SANDBOXES_DOCKER_SIZE=%dg\n", a.Sizes.DockerGiB)
+		"files/home/.hermes/.env": "# The agent's settings, written by troupe. Keys are never here: they never enter the VM.\n",
 	}
 	if len(a.Soul) > 0 {
 		files["files/home/.hermes/SOUL.md"] = string(a.Soul)
@@ -546,6 +482,11 @@ func Write(data string, a Agent) (string, error) {
 			return "", err
 		}
 	}
+	if err := registry.WriteRecord(staging, registry.Record{Reference: a.Image.Reference, Type: a.Image.Type, Version: a.Image.Version,
+		CreatedAt: a.Created.UTC().Format(time.RFC3339), DisplayName: a.DisplayName, Services: a.Services,
+		CPUs: a.Sizes.CPUs, MemoryGiB: a.Sizes.MemoryGiB, RootGiB: a.Sizes.RootGiB, DockerGiB: a.Sizes.DockerGiB}); err != nil {
+		return "", err
+	}
 	if err := os.Chmod(staging, 0o700); err != nil {
 		return "", err
 	}
@@ -555,100 +496,35 @@ func Write(data string, a Agent) (string, error) {
 	return folder, nil
 }
 
-// HasRegistrySecret reports whether sbx holds a registry credential for host (host only): sbx
-// pulls a kit's image with it, never with Docker's login.
-func HasRegistrySecret(ctx context.Context, runner sbx.Runner, host string) (bool, error) {
-	out, err := runner.Output(ctx, sbx.Call{Args: []string{"secret", "ls", "--json"}, Timeout: time.Minute, Private: true})
-	if err != nil {
-		return false, err
-	}
-	var listing struct {
-		Secrets []struct{ Type, Name string } `json:"secrets"`
-	}
-	if err := json.Unmarshal(out, &listing); err != nil {
-		return false, errors.New("unreadable sbx secret listing")
-	}
-	for _, s := range listing.Secrets {
-		if s.Type == "registry" && s.Name == host {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-// StoreToken gives one registry token to the readers of the kits that need it: Docker (troupe
-// reads the kit's files through it) and sbx (it pulls the VM image only with its own
-// credential). The token travels on stdin only.
-func StoreToken(ctx context.Context, d Docker, runner sbx.Runner, host, user string, token []byte, docker, sandboxes bool) error {
-	if docker {
-		login, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		defer cancel()
-		cmd := exec.CommandContext(login, "docker", "login", host, "--username", user, "--password-stdin")
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(token), d.Log, d.Log
-		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-		cmd.WaitDelay = 10 * time.Second
-		if err := cmd.Run(); err != nil {
-			return errors.New("docker_login_failed")
-		}
-	}
-	if !sandboxes {
-		return nil
-	}
-	if _, err := runner.Output(ctx, sbx.Call{Args: []string{"secret", "set", "--registry", host, "--username", user, "--password-stdin"},
-		Stdin: bytes.NewReader(token), Timeout: time.Minute, Private: true}); err != nil {
-		return errors.New("sbx_registry_secret_failed")
+// Login stores a registry token in Docker, through which troupe reads a kit. The token travels
+// on stdin only.
+func (d Docker) Login(ctx context.Context, host, user string, token []byte) error {
+	login, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(login, "docker", "login", host, "--username", user, "--password-stdin")
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(token), d.Log, d.Log
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 10 * time.Second
+	if err := cmd.Run(); err != nil {
+		return errors.New("docker_login_failed")
 	}
 	return nil
 }
 
-// Resize rewrites a published agent's sizes in the files troupe wrote for it: cpus and memory
-// in its sbxenv.yaml, the disks in its storage.env (the Docker disk only when dockerGiB is above
-// zero: an agent without one keeps none). Each line must appear exactly once, as Write writes
-// it; anything else is refused and nothing changes. restore puts both files back.
-func Resize(folder string, cpus, memoryGiB, rootGiB, dockerGiB int) (restore func(), err error) {
-	edits := []struct {
-		file    string
-		pattern *regexp.Regexp
-		line    string
-	}{
-		{"sbxenv.yaml", regexp.MustCompile(`(?m)^  cpus: [1-9][0-9]*$`), fmt.Sprintf("  cpus: %d", cpus)},
-		{"sbxenv.yaml", regexp.MustCompile(`(?m)^  memory: [1-9][0-9]*g$`), fmt.Sprintf("  memory: %dg", memoryGiB)},
-		{"storage.env", regexp.MustCompile(`(?m)^DOCKER_SANDBOXES_ROOT_SIZE=[1-9][0-9]*g$`), fmt.Sprintf("DOCKER_SANDBOXES_ROOT_SIZE=%dg", rootGiB)},
+// Change rewrites an agent's record (its sizes, its kit's version, its services) and returns
+// how to put the old one back.
+func Change(folder string, change func(*registry.Record)) (restore func(), err error) {
+	old, err := registry.ReadRecord(folder)
+	if err != nil {
+		return nil, err
 	}
-	if dockerGiB > 0 {
-		edits = append(edits, struct {
-			file    string
-			pattern *regexp.Regexp
-			line    string
-		}{"storage.env", regexp.MustCompile(`(?m)^DOCKER_SANDBOXES_DOCKER_SIZE=[1-9][0-9]*g$`), fmt.Sprintf("DOCKER_SANDBOXES_DOCKER_SIZE=%dg", dockerGiB)})
+	changed := old
+	changed.Services = append([]string{}, old.Services...)
+	change(&changed)
+	if err := registry.WriteRecord(folder, changed); err != nil {
+		return nil, err
 	}
-	texts, originals := map[string]string{}, map[string]string{}
-	for _, e := range edits {
-		text, ok := texts[e.file]
-		if !ok {
-			data, err := os.ReadFile(filepath.Join(folder, e.file))
-			if err != nil {
-				return nil, err
-			}
-			text, originals[e.file] = string(data), string(data)
-		}
-		if n := len(e.pattern.FindAllStringIndex(text, -1)); n != 1 {
-			return nil, fmt.Errorf("%s: expected one %q line, found %d", filepath.Join(folder, e.file), e.line, n)
-		}
-		texts[e.file] = e.pattern.ReplaceAllLiteralString(text, e.line)
-	}
-	restore = func() {
-		for name, text := range originals {
-			replace(filepath.Join(folder, name), text)
-		}
-	}
-	for name, text := range texts {
-		if err := replace(filepath.Join(folder, name), text); err != nil {
-			restore()
-			return nil, err
-		}
-	}
-	return restore, nil
+	return func() { registry.WriteRecord(folder, old) }, nil
 }
 
 // Compare orders two MAJOR.MINOR.PATCH versions: negative when a is older, zero when equal,
@@ -674,70 +550,4 @@ func Major(version string) string {
 		return m[1]
 	}
 	return ""
-}
-
-// Repin points a published agent's folder at another version of its kit: the one kits line
-// of its sbxenv.yaml, as Write writes it, and source.json's reference and version, keeping
-// every other field. Anything else is refused and nothing changes. restore puts both back.
-func Repin(folder, oldReference string, img Image) (restore func(), err error) {
-	envPath, sourcePath := filepath.Join(folder, "sbxenv.yaml"), filepath.Join(folder, "source.json")
-	envData, err := os.ReadFile(envPath)
-	if err != nil {
-		return nil, err
-	}
-	sourceData, err := os.ReadFile(sourcePath)
-	if err != nil {
-		return nil, err
-	}
-	line := regexp.MustCompile(`(?m)^  - ` + regexp.QuoteMeta(strconv.Quote(oldReference)) + `$`)
-	if n := len(line.FindAllIndex(envData, -1)); n != 1 {
-		return nil, fmt.Errorf("%s: expected one kits line for %s, found %d", envPath, oldReference, n)
-	}
-	newEnv := line.ReplaceAllLiteral(envData, []byte("  - "+strconv.Quote(img.Reference)))
-	var fields map[string]any
-	if err := json.Unmarshal(sourceData, &fields); err != nil {
-		return nil, fmt.Errorf("%s: malformed", sourcePath)
-	}
-	if fields["reference"] != oldReference {
-		return nil, fmt.Errorf("%s: names %v, not %s", sourcePath, fields["reference"], oldReference)
-	}
-	fields["reference"], fields["version"] = img.Reference, img.Version
-	newSource, err := json.MarshalIndent(fields, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	if bytes.HasSuffix(sourceData, []byte("\n")) {
-		newSource = append(newSource, '\n')
-	}
-	restore = func() {
-		replace(envPath, string(envData))
-		replace(sourcePath, string(sourceData))
-	}
-	if err := replace(envPath, string(newEnv)); err != nil {
-		return nil, err
-	}
-	if err := replace(sourcePath, string(newSource)); err != nil {
-		restore()
-		return nil, err
-	}
-	return restore, nil
-}
-
-// replace writes path's new text beside it and renames it into place.
-func replace(path, text string) error {
-	temporary, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".")
-	if err != nil {
-		return err
-	}
-	if _, err := temporary.WriteString(text); err != nil {
-		temporary.Close()
-		os.Remove(temporary.Name())
-		return err
-	}
-	temporary.Close()
-	if err := os.Rename(temporary.Name(), path); err != nil {
-		os.Remove(temporary.Name())
-		return err
-	}
-	return nil
 }

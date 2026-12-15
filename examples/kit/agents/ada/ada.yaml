@@ -1,7 +1,0 @@
-# syntax=docker/sandbox-kit:3
-# ada's own layer on the coder workload: his identity seeds.
-schemaVersion: "3"
-kind: mixin
-version: 1.0.0
-provides: ["ada@1.0.0"]
-requires: ["coder"]

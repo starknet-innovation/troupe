@@ -1,14 +1,12 @@
 // Package budget compares what an agent would add to this machine against what the machine has,
-// after a reserve for the host and each VM's own overhead. It counts every sandbox sbx runs,
-// troupe's or another tool's: they share the machine.
+// after a reserve for the host and each VM's own overhead. It counts every VM in troupe's
+// microsandbox home: they share the machine.
 //
 // Over budget is a warning the operator confirms; only what cannot work at all (one agent larger
-// than the machine) is refused. The figures are measured on the host that runs the agents:
-//   - a VM's host memory (its containerd-shim-nerdbox process) peaked about 1 GiB above its guest
-//     size, with the guest full during a heavy Rust build: its anonymous memory (guest RAM and the
-//     VMM's own) stayed within the declared size, and the rest was the kit image's layers mapped
-//     in. With the VM's sbx exec process (about 100 MiB once settled), each running VM counts
-//     1.25 GiB beyond its declared memory;
+// than the machine) is refused.
+//   - Each running VM counts 1.25 GiB of host memory beyond its declared memory. That figure was
+//     measured on the VM runtime troupe used before microsandbox (a full guest during a heavy
+//     Rust build) and is kept as a margin: it is not measured again on microsandbox.
 //   - VM disks are sparse files that grow as the guest fills them, so a disk counts what it may
 //     still grow: its declared size minus what it already holds.
 package budget
@@ -30,7 +28,7 @@ const (
 	mib = int64(1) << 20
 	// OverheadMiB is each running VM's host memory beyond its declared memory.
 	OverheadMiB = 1280
-	// ReserveGiB is the memory kept back for the host itself, beyond sandboxd's own.
+	// ReserveGiB is the memory kept back for the host itself.
 	ReserveGiB = 2
 	// DiskReservePercent of the disks' filesystem stays free.
 	DiskReservePercent = 10
@@ -42,16 +40,15 @@ const (
 
 // Host is this machine's figures. Zero values mean unknown.
 type Host struct {
-	Memory      int64 // bytes of memory (MemTotal)
-	Cores       int
-	SandboxdRSS int64 // bytes the sandbox daemon itself holds
-	DiskFree    int64 // bytes free on the filesystem holding the VM disks
-	DiskSize    int64 // that filesystem's size
-	DiskGrowth  int64 // bytes the existing VM disks may still grow
+	Memory     int64 // bytes of memory (MemTotal)
+	Cores      int
+	DiskFree   int64 // bytes free on the filesystem holding the VM disks
+	DiskSize   int64 // that filesystem's size
+	DiskGrowth int64 // bytes the existing VM disks may still grow
 }
 
-// Sandbox is one sandbox sbx runs, as sbx ls reports it.
-type Sandbox struct {
+// VM is one VM msb has, with the sizes msb inspect reports.
+type VM struct {
 	Name      string
 	CPUs      int
 	MemoryMiB int
@@ -64,7 +61,7 @@ type Want struct {
 	CPUs          int
 	MemoryGiB     int
 	DiskGrowthGiB int // new disk the change adds (a create: both disks; a start: none)
-	// NewVM: the disks are a new VM's, already counted in the host's growth once its sandbox
+	// NewVM: the disks are a new VM's, already counted in the host's growth once the VM
 	// exists (a resumed create).
 	NewVM bool
 	// Count is how many VMs of these sizes are wanted at once (0 means one).
@@ -91,17 +88,17 @@ type Result struct {
 	Notes      []string
 }
 
-// Check counts the running sandboxes other than the wanted agent, plus the agent at its wanted
+// Check counts the running VMs other than the wanted agent, plus the agent at its wanted
 // size (Count of them), against the host. One VM larger than the machine is impossible; more
 // VMs than fit are only over budget. Memory is counted in MiB, so a margin under a GiB is not
 // rounded away.
-func Check(h Host, sandboxes []Sandbox, w Want) Result {
+func Check(h Host, vms []VM, w Want) Result {
 	var r Result
 	count := int64(max(w.Count, 1))
 	if h.Memory == 0 || h.Cores == 0 {
 		r.Notes = append(r.Notes, "this machine's memory or cores could not be read, so they were not checked")
 	} else {
-		memory := (h.Memory-h.SandboxdRSS)/mib - ReserveGiB*1024
+		memory := h.Memory/mib - ReserveGiB*1024
 		wanted := int64(w.MemoryGiB)*1024 + OverheadMiB
 		if wanted > memory {
 			r.Impossible = fmt.Sprintf("%s alone needs %d GiB of memory with its VM's overhead; this machine has %d GiB for agents",
@@ -113,7 +110,7 @@ func Check(h Host, sandboxes []Sandbox, w Want) Result {
 			return r
 		}
 		usedMemory, usedCPUs := count*wanted, count*int64(w.CPUs)
-		for _, s := range sandboxes {
+		for _, s := range vms {
 			if s.Name == w.Name {
 				continue
 			}
@@ -133,7 +130,7 @@ func Check(h Host, sandboxes []Sandbox, w Want) Result {
 		r.Notes = append(r.Notes, "the VM disks' free space could not be read, so disk was not checked")
 	} else {
 		disks := count * int64(w.DiskGrowthGiB)
-		for _, s := range sandboxes {
+		for _, s := range vms {
 			if s.Name == w.Name && w.NewVM {
 				disks -= int64(w.DiskGrowthGiB) // its disks exist already: the host's growth counts them
 			}
@@ -156,14 +153,14 @@ type Room struct {
 }
 
 // Max is the room for name on this machine: the reserves Check keeps, less every other running
-// sandbox. CPUs are all the machine's threads unless other VMs would pass the overcommit: CPU is
+// VM. CPUs are all the machine's threads unless other VMs would pass the overcommit: CPU is
 // time-shared, so the host is still scheduled; memory is the hard limit.
-func Max(h Host, sandboxes []Sandbox, name string) Room {
+func Max(h Host, vms []VM, name string) Room {
 	room := Room{CPUs: -1, MemoryGiB: -1, DiskGiB: -1}
 	if h.Memory > 0 && h.Cores > 0 {
-		memory := (h.Memory-h.SandboxdRSS)/mib - ReserveGiB*1024 - OverheadMiB
+		memory := h.Memory/mib - ReserveGiB*1024 - OverheadMiB
 		cpus := int64(h.Cores) * (100 + CPUOvercommitPercent) / 100
-		for _, s := range sandboxes {
+		for _, s := range vms {
 			if s.Name != name && s.Running {
 				memory -= int64(s.MemoryMiB) + OverheadMiB
 				cpus -= int64(s.CPUs)
@@ -184,24 +181,29 @@ func ceilGiB(m int64) int64 { return (m + 1023) / 1024 }
 
 // Paths are where Measure reads the host's figures; tests point them at fakes.
 type Paths struct {
-	Meminfo  string // /proc/meminfo
-	Proc     string // /proc
-	Sandboxd string // the sandbox daemon's state folder (its pidfile, and containerd's disks below)
+	Meminfo string // /proc/meminfo
+	Home    string // troupe's microsandbox home, which holds every VM's disks
 }
 
 // Measure reads this machine's figures; a figure it cannot read stays zero.
 func Measure(p Paths) Host {
 	h := Host{Cores: runtime.NumCPU()}
 	h.Memory = meminfo(p.Meminfo, "MemTotal")
-	if pid, err := os.ReadFile(filepath.Join(p.Sandboxd, "sandboxd.pid")); err == nil {
-		h.SandboxdRSS = meminfo(filepath.Join(p.Proc, strings.TrimSpace(string(pid)), "status"), "VmRSS")
+	// Before the first VM the home may not exist yet: its nearest existing parent is on the
+	// same filesystem.
+	folder := p.Home
+	for folder != "/" && folder != "." {
+		if _, err := os.Stat(folder); err == nil {
+			break
+		}
+		folder = filepath.Dir(folder)
 	}
 	var fs syscall.Statfs_t
-	if syscall.Statfs(p.Sandboxd, &fs) == nil {
+	if syscall.Statfs(folder, &fs) == nil {
 		h.DiskFree = int64(fs.Bavail) * int64(fs.Bsize)
 		h.DiskSize = int64(fs.Blocks) * int64(fs.Bsize)
 	}
-	h.DiskGrowth = growth(p.Sandboxd)
+	h.DiskGrowth = growth(p.Home)
 	return h
 }
 
@@ -226,18 +228,18 @@ func meminfo(path, key string) int64 {
 	return 0
 }
 
-// diskGlobs are where sandboxd keeps each VM's root disk and Docker disk (sbx 0.48).
+// diskGlobs are where msb keeps each VM's root disk and the disks it owns (msb 0.8.5).
 var diskGlobs = []string{
-	"containerd/root/io.containerd.snapshotter.v1.erofs/snapshots/*/rwlayer.img",
-	"containerd/root/com.docker.volume.driver.v1.block/images/*.img",
+	"sandboxes/*/upper.ext4",
+	"sandboxes/*/owned-volumes/*/disk.raw",
 }
 
 // growth is how much the existing VM disks may still grow: each sparse file's size minus the
 // blocks it holds.
-func growth(sandboxd string) int64 {
+func growth(home string) int64 {
 	var total int64
 	for _, pattern := range diskGlobs {
-		matches, _ := filepath.Glob(filepath.Join(sandboxd, pattern))
+		matches, _ := filepath.Glob(filepath.Join(home, pattern))
 		for _, path := range matches {
 			info, err := os.Lstat(path)
 			if err != nil || !info.Mode().IsRegular() {

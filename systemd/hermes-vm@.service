@@ -1,5 +1,5 @@
 [Unit]
-Description=Hermes agent VM for %i (microsandbox)
+Description=Hermes agent VM for %i
 Documentation=https://github.com/starknet-innovation/troupe
 After=network-online.target
 Wants=network-online.target
@@ -8,8 +8,6 @@ Wants=network-online.target
 # msb start boots the VM and returns; the VM process it leaves is the unit's main process.
 Type=forking
 User=@USER@
-# A suspended agent (a disposable copy of it exists) is skipped, not failed.
-ExecCondition=@TROUPE@ guard check %i
 
 # The VM's own systemd runs the gateway. Starting gives the VM process the agent's keys in its
 # environment; nothing else holds them.

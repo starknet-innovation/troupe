@@ -15,6 +15,7 @@ import (
 	"github.com/starknet-innovation/troupe/internal/help"
 	"github.com/starknet-innovation/troupe/internal/progress"
 	"github.com/starknet-innovation/troupe/internal/published"
+	"github.com/starknet-innovation/troupe/internal/registry"
 )
 
 var resetHelp = help.Render(help.Command{
@@ -22,7 +23,7 @@ var resetHelp = help.Render(help.Command{
 	Usage:   []string{"reset AGENT [flags]"},
 	Args:    []help.Arg{{Name: "AGENT", Desc: "The agent to reset."}},
 	Flags: []help.Flag{
-		{Name: "check", Desc: "Only check that a reset would pass (exit 0); no prompt, no sudo, only the build cache changes.", Default: "off"},
+		{Name: "check", Desc: "Only check that a reset would pass (exit 0); no prompt, no sudo, only Docker's build cache changes.", Default: "off"},
 		{Name: "yes", Desc: "Answer the confirmation, for scripts.", Default: "ask"},
 		{Name: "force", Desc: "Reset even over the machine's resource budget.", Default: "ask"},
 	},
@@ -45,20 +46,19 @@ var deleteHelp = help.Render(help.Command{
 })
 
 var resizeHelp = help.Render(help.Command{
-	Summary: "Change an agent's CPUs, memory or disks, keeping everything it has.",
+	Summary: "Change an agent's CPUs, memory or root disk in place, keeping everything it has.",
 	Usage:   []string{"resize AGENT [flags]"},
 	Args:    []help.Arg{{Name: "AGENT", Desc: "The agent to resize."}},
 	Flags: []help.Flag{
 		{Name: "cpu", Value: "N|max", Desc: "CPUs; max is all this machine has.", Default: "unchanged"},
 		{Name: "memory", Value: "GiB|max", Desc: "Memory in GiB; max is all that is left after the host's reserve and the VM's overhead.", Default: "unchanged"},
 		{Name: "storage", Value: "GiB|max", Desc: "Root disk in GiB; it can only grow. max adds all the free disk left (after 10% kept free).", Default: "unchanged"},
-		{Name: "docker", Value: "GiB|max", Desc: "Docker disk in GiB; the new VM's starts empty, as on every resize (images and cache are rebuilt). With --storage max too, the free disk is split in the current sizes' ratio.", Default: "unchanged"},
 		{Name: "force", Desc: "Resize even over the machine's resource budget.", Default: "ask"},
 	},
 	Notes: []string{
-		"Moves the agent into a new VM at the new sizes, with its memory, sessions, workspace and skills.",
-		"With no sizes, moves it into a fresh VM at the sizes on record.",
-		"If it stops partway, run it again without sizes: it resumes.",
+		"The VM keeps both its disks and everything on them: only its sizes change.",
+		"Lets a running agent finish its work, stops its VM, changes it and starts it again. Asks for sudo.",
+		"The Docker disk keeps the size it was created with: microsandbox cannot resize it.",
 	},
 })
 
@@ -111,36 +111,22 @@ func deleteCommand(e env, args []string) int {
 		return usageError(e, deleteHelp, "delete: name one agent")
 	}
 	name := rest[0]
-	if !sandboxName.MatchString(name) {
+	if !vmName.MatchString(name) {
 		return usageError(e, deleteHelp, "delete: malformed agent name: %s", name)
 	}
 	if strings.HasSuffix(name, "-lab") {
 		return usageError(e, deleteHelp, "delete: %s is a Lab, never an agent", name)
 	}
-	reg, _, err := e.registry()
-	if err != nil {
-		return fail(e, err)
-	}
-	names, err := reg.Names()
-	if err != nil {
-		return fail(e, err)
-	}
+	reg := e.registry()
 	// An agent troupe knows, or what troupe kept of one (a create that failed partway): its own
 	// receipts or the folder it wrote. Never a keys folder alone (other tools keep theirs in the
-	// same place) and never a sandbox troupe has no record of.
-	registered := contains(names, name)
-	published := filepath.Join(reg.Data, "agents", name)
-	if !registered && !agent.Existed(name) && !exists(published) {
+	// same place) and never a VM troupe has no record of.
+	folder := filepath.Join(reg.Data, "agents", name)
+	if !agent.Existed(name) && !exists(folder) {
 		return fail(e, fmt.Errorf("troupe has no agent named %s", name))
 	}
 	if reservedName(name) {
 		return fail(e, fmt.Errorf("%s is a name troupe reserves", name))
-	}
-	local := ""
-	if registered {
-		if folder, err := reg.Folder(name); err == nil && filepath.Dir(folder) != filepath.Join(reg.Data, "agents") {
-			local = folder
-		}
 	}
 	// Confirmed with the name people read (as created, such as "Mr. Doyle"), not the ID. Shown
 	// between plain quotes exactly as it must be typed: agentNames holds it to printable text.
@@ -154,17 +140,7 @@ func deleteCommand(e env, args []string) int {
 	if err != nil {
 		return fail(e, err)
 	}
-	folder := published
-	if local != "" {
-		folder = ""
-	}
-	if err := a.Delete(e.ctx, folder); err != nil {
-		return a.Report(err)
-	}
-	if local != "" {
-		a.Printer.Print("delete", progress.Info, "Its own folder "+local+" stays: troupe did not write it")
-	}
-	return 0
+	return a.Report(a.Delete(e.ctx, folder))
 }
 
 func chatCommand(e env, args []string) int {
@@ -189,16 +165,12 @@ func chatCommand(e env, args []string) int {
 // (sandbox-pairs/collector.json is the collector's pause record).
 func reservedName(name string) bool { return name == "collector" }
 
-// known fails unless troupe knows the agent (in the kits root or published).
+// known fails unless troupe knows the agent.
 func known(e env, name string) error {
-	if !sandboxName.MatchString(name) {
+	if !vmName.MatchString(name) {
 		return fmt.Errorf("malformed agent name: %s", name)
 	}
-	reg, _, err := e.registry()
-	if err != nil {
-		return err
-	}
-	_, err = reg.Folder(name)
+	_, err := e.registry().Folder(name)
 	return err
 }
 
@@ -223,14 +195,14 @@ func resizeCommand(e env, args []string) int {
 	var f sizeFlags
 	force := false
 	rest, code, ok := subcommand(e, "resize", resizeHelp, args, func(set *flag.FlagSet) {
-		f.register(set)
+		f.register(set, false)
 		set.BoolVar(&force, "force", false, "")
 	})
 	if !ok {
 		return code
 	}
-	if len(rest) != 1 {
-		return usageError(e, resizeHelp, "resize: name one agent")
+	if len(rest) != 1 || !f.given() {
+		return usageError(e, resizeHelp, "resize: name one agent and at least one new size")
 	}
 	if err := f.inRange(); err != nil {
 		return usageError(e, resizeHelp, "resize: %v", err)
@@ -239,30 +211,22 @@ func resizeCommand(e env, args []string) int {
 	if err := known(e, name); err != nil {
 		return fail(e, err)
 	}
-	reg, _, err := e.registry()
-	if err != nil {
-		return fail(e, err)
-	}
+	reg := e.registry()
 	folder, err := reg.Folder(name)
 	if err != nil {
 		return fail(e, err)
 	}
-	// A local agent's sizes are its own folder's files, which troupe never edits: it moves
-	// at them, and is refused new ones.
-	if filepath.Dir(folder) != filepath.Join(reg.Data, "agents") && f.given() {
-		return fail(e, fmt.Errorf("%s's sizes are in its own folder (%s): edit cpus and memory in sbxenv.yaml or the disks in storage.env, then run troupe resize %s", name, folder, name))
-	}
-	kit, err := agent.ReadKit(reg, name)
+	rec, err := reg.Record(name)
 	if err != nil {
 		return fail(e, err)
 	}
-	if f.storage.n > 0 && f.storage.n < kit.RootGiB {
-		return fail(e, fmt.Errorf("the root disk can only grow: %s has %d GiB", name, kit.RootGiB))
+	if f.storage.n > 0 && f.storage.n < rec.RootGiB {
+		return fail(e, fmt.Errorf("the root disk can only grow: %s has %d GiB", name, rec.RootGiB))
 	}
-	if f.docker.given() && kit.DockerGiB == 0 {
-		return fail(e, fmt.Errorf("%s has no Docker disk to resize", name))
+	if agent.Open(name) {
+		return fail(e, fmt.Errorf("an earlier run on %s stopped partway; finish it first (run it again)", name))
 	}
-	current := published.Defaults{CPUs: kit.CPUs, MemoryGiB: kit.MemoryGiB, RootGiB: kit.RootGiB, DockerGiB: kit.DockerGiB}
+	current := published.Defaults{CPUs: rec.CPUs, MemoryGiB: rec.MemoryGiB, RootGiB: rec.RootGiB, DockerGiB: rec.DockerGiB}
 	a, err := lifecycleAgent(e, "resize", name, true)
 	if err != nil {
 		return fail(e, err)
@@ -275,38 +239,25 @@ func resizeCommand(e env, args []string) int {
 	if err != nil {
 		return a.Report(budgetFailure(err))
 	}
-	changed := sizes != current
-	if changed && agent.Open(name) {
-		return fail(e, fmt.Errorf("an earlier run on %s stopped partway; finish it first (run it again: troupe resize %s without sizes resumes a move)", name, name))
+	if sizes == current {
+		a.Printer.Print("resize", progress.Info, a.Printer.Agent+" already has these sizes: "+f.describe(sizes))
+		return 0
 	}
-	root := sizes.RootGiB
-	next := budget.Want{Name: name, CPUs: sizes.CPUs, MemoryGiB: sizes.MemoryGiB,
-		DiskGrowthGiB: max(root-kit.RootGiB+sizes.DockerGiB-kit.DockerGiB, 0)}
+	next := budget.Want{Name: name, CPUs: sizes.CPUs, MemoryGiB: sizes.MemoryGiB, DiskGrowthGiB: sizes.RootGiB - rec.RootGiB}
 	if err := checkBudget(e, a.Runner, a.Printer, next, askBudget(force)); err != nil {
 		return a.Report(budgetFailure(err))
 	}
-	// sudo before anything changes: the confirmation above is the only prompt before it.
-	stopSudo, err := askSudo(e.ctx)
-	if err != nil {
-		return fail(e, err)
-	}
-	defer stopSudo()
-	restore := func() {}
-	if changed {
-		if restore, err = published.Resize(folder, sizes.CPUs, sizes.MemoryGiB, root, sizes.DockerGiB); err != nil {
-			return fail(e, err)
-		}
-		a.Printer.Print("resize", progress.Info, "New sizes recorded: "+f.describe(sizes))
-	}
-	result := runTransaction(e, "resize", name, skipBudget, func(a *agent.Agent, o agent.RecreateOptions) error {
-		return a.Migrate(e.ctx, o)
-	})
-	// A move that failed before it began (its preflight refused, or it was interrupted) leaves
-	// the agent as it was: the old sizes go back. One that began resumes at the new sizes.
-	if result != 0 && !agent.Open(name) {
-		restore()
-	}
-	return result
+	a.Printer.Print("resize", progress.Info, "New sizes: "+f.describe(sizes))
+	from := agent.Sizes{CPUs: rec.CPUs, MemoryGiB: rec.MemoryGiB, RootGiB: rec.RootGiB, DockerGiB: rec.DockerGiB}
+	to := agent.Sizes{CPUs: sizes.CPUs, MemoryGiB: sizes.MemoryGiB, RootGiB: sizes.RootGiB, DockerGiB: rec.DockerGiB}
+	// The record follows the VM: written once msb holds the new sizes, so the two never differ
+	// for longer than this call, whichever way it ends.
+	return a.Report(a.Resize(e.ctx, from, to, func() error {
+		_, err := published.Change(folder, func(r *registry.Record) {
+			r.CPUs, r.MemoryGiB, r.RootGiB = to.CPUs, to.MemoryGiB, to.RootGiB
+		})
+		return err
+	}))
 }
 
 // sizesInRange refuses a negative or absurd size before it reaches any sum.
@@ -314,8 +265,8 @@ func sizesInRange(cpus, memoryGiB, storageGiB int) error {
 	switch {
 	case cpus < 0 || memoryGiB < 0 || storageGiB < 0:
 		return errors.New("sizes must be positive whole numbers")
-	case cpus > 1024 || memoryGiB > 1<<16 || storageGiB > 1<<20:
-		return errors.New("sizes must be at most 1024 CPUs, 65536 GiB of memory and 1048576 GiB of disk")
+	case cpus > published.MaxCPUs || memoryGiB > published.MaxMemoryGiB || storageGiB > published.MaxDiskGiB:
+		return fmt.Errorf("sizes must be at most %d CPUs, %d GiB of memory and %d GiB of disk", published.MaxCPUs, published.MaxMemoryGiB, published.MaxDiskGiB)
 	}
 	return nil
 }

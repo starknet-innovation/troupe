@@ -12,11 +12,11 @@ import (
 )
 
 var reseedHelp = help.Render(help.Command{
-	Summary: "Make an agent's seeded skills, scripts or SOUL.md match its kits' seeds.",
+	Summary: "Make an agent's seeded skills, scripts or SOUL.md match its kit's seeds.",
 	Usage:   []string{"reseed TARGET AGENT [flags]"},
 	Args: []help.Arg{
 		{Name: "TARGET", Desc: "What to update: skills, scripts or soul."},
-		{Name: "AGENT", Desc: "An agent in the kits root, after a finished create or reset."},
+		{Name: "AGENT", Desc: "A running agent, after a finished create or reset."},
 	},
 	Flags: []help.Flag{
 		{Name: "dry-run", Desc: "Only list the changes.", Default: "off"},
@@ -57,16 +57,12 @@ func reseedCommand(e env, args []string) int {
 	if err != nil {
 		return fail(e, err)
 	}
-	reg, _, err := e.registry()
-	if err != nil {
-		return fail(e, err)
-	}
-	kits, err := reg.Kits(rest[0])
+	seeds, err := agentSeeds(e, rest[0])
 	if err != nil {
 		return fail(e, err)
 	}
 	if info, err := os.Stdin.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
 		opts.Confirm = agent.TerminalConfirm(os.Stdin, e.out)
 	}
-	return a.Report(a.Update(e.ctx, agent.Seeds{Kits: kits}, kind, opts))
+	return a.Report(a.Update(e.ctx, seeds, kind, opts))
 }

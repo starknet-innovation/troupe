@@ -1,8 +1,14 @@
 // Package agent starts, stops and drains one Hermes agent on this host.
 //
-// Every step mirrors the operator procedure it replaces: one privileged session (sudo asked
-// once, kept alive), the host-wide and per-agent maintenance locks, the honest sandboxd probe
-// before every sbx call, and guest jobs that call Hermes's own gateway functions.
+// An agent's VM is a microsandbox VM that runs systemd as its first process, and the gateway
+// as a service of it (hermes-gateway.service, from the kit's image). The host unit
+// (hermes-vm@NAME) owns the VM's process and gives it the agent's keys at each start; it knows
+// nothing of the gateway. So the evidence of the gateway is always its unit in the VM, asked
+// through msb exec, never the host unit's process.
+//
+// Every command runs in one privileged session (sudo asked once, kept alive) under the
+// host-wide and per-agent maintenance locks, and works in the VM through guest jobs that call
+// Hermes's own gateway functions.
 package agent
 
 import (
@@ -17,12 +23,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/starknet-innovation/troupe/internal/guard"
 	"github.com/starknet-innovation/troupe/internal/guest"
+	"github.com/starknet-innovation/troupe/internal/msb"
 	"github.com/starknet-innovation/troupe/internal/progress"
-	"github.com/starknet-innovation/troupe/internal/sbx"
 	"github.com/starknet-innovation/troupe/internal/sudo"
 )
 
@@ -32,15 +39,13 @@ type Agent struct {
 	// Command names the operator command for lines that belong to no step.
 	Command string
 	Paths   guard.Paths
-	Runner  sbx.Runner
+	Runner  msb.Runner
 	Printer *progress.Printer
-	// Slack means the agent's base kit uses Slack, so readiness requires it connected.
+	// Slack means the agent's kit uses Slack, so readiness requires it connected.
 	Slack bool
 	// Terminal is where sudo asks for the password.
 	Terminal io.Reader
 	Timing   Timing
-	// Probe replaces the sandboxd probe in tests; nil means guard.Probe on Paths.
-	Probe func(context.Context) error
 	// Free replaces the free-space reading in tests (bytes available under a folder).
 	Free func(path string) (int64, error)
 	// State holds each agent's transaction receipts; "" means
@@ -50,17 +55,6 @@ type Agent struct {
 	afterDrain func()
 }
 
-func (a *Agent) probe(ctx context.Context) error {
-	if a.Probe != nil {
-		return a.Probe(ctx)
-	}
-	// microsandbox has no daemon to probe: each VM is its own process.
-	if a.Runner.Micro() {
-		return nil
-	}
-	return guard.Probe(ctx, a.Paths)
-}
-
 // Timing holds every wait; tests shorten them.
 type Timing struct {
 	ReadyTries int
@@ -68,8 +62,10 @@ type Timing struct {
 	StopWait   time.Duration
 	StopEvery  time.Duration
 	Keepalive  time.Duration
-	Drain      DrainTiming
-	Restart    RestartTiming
+	// Boot is how often a VM that is starting is asked again.
+	Boot    time.Duration
+	Drain   DrainTiming
+	Restart RestartTiming
 }
 
 // RestartTiming is how long a graceful restart is awaited and confirmed.
@@ -86,8 +82,8 @@ func DefaultTiming() Timing {
 	return Timing{
 		ReadyTries: 60, ReadyEvery: 2 * time.Second,
 		StopWait: 120 * time.Second, StopEvery: 2 * time.Second,
-		Keepalive: 240 * time.Second,
-		Drain:     DefaultDrainTiming(),
+		Keepalive: 240 * time.Second, Boot: 2 * time.Second,
+		Drain: DefaultDrainTiming(),
 		Restart: RestartTiming{Wait: 5 * time.Minute, Outstanding: time.Minute, Poll: 5 * time.Second,
 			Settle: 30 * time.Second, Index: 3 * time.Minute, IndexPoll: 15 * time.Second},
 	}
@@ -115,22 +111,6 @@ func Plain(word any) string {
 		return s
 	}
 	return "unknown"
-}
-
-// Unit is the agent's gateway unit.
-func (a *Agent) Unit() string {
-	if a.Runner.Micro() {
-		return MicroUnitPrefix + a.Name + ".service"
-	}
-	return "hermes-gateway@" + a.Name + ".service"
-}
-
-// vmGone reports that no VM process of name is left on the host.
-func (a *Agent) vmGone(name string) bool {
-	if a.Runner.Micro() {
-		return sbx.MicroGone(name)
-	}
-	return guard.VMGone(a.Paths, name)
 }
 
 // LogFile is a private file under troupe's state folder for this agent.
@@ -182,7 +162,7 @@ func (s *session) close() {
 }
 
 // begin asks for sudo once (the only interactive privileged step), takes the host-wide and
-// per-agent locks shared with every other maintenance tool, keeps sudo alive and probes.
+// per-agent locks shared with every other maintenance tool, and keeps sudo alive.
 func (a *Agent) begin(ctx context.Context) (*session, error) {
 	if err := sudo.Ask(ctx, a.Terminal); err != nil {
 		return nil, Failure{"preflight", "sudo_required"}
@@ -206,18 +186,28 @@ func (a *Agent) begin(ctx context.Context) (*session, error) {
 			case <-stop:
 				return
 			case <-time.After(every):
-				exec.Command("sudo", "-n", "-v").Run()
+				answer("sudo", "-n", "-v")
 			}
 		}
 	}(s.stop, a.Timing.Keepalive)
-	if err := a.probe(ctx); err != nil {
-		s.close()
-		return nil, Failure{"preflight", "sandboxd_unhealthy"}
-	}
 	return s, nil
 }
 
-// systemctl runs a privileged systemctl call without prompting; its chatter goes to the log.
+// answer is what a quick question to this machine prints, "" when it is not answered in time.
+func answer(name string, args ...string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, name, args...).Output()
+	return strings.TrimSpace(string(out))
+}
+
+// systemctlWait is the longest troupe waits for systemctl: past the unit's own limits for a stop
+// followed by a start (TimeoutStopSec and TimeoutStartSec). Tests shorten it.
+var systemctlWait = 12 * time.Minute
+
+// systemctl runs a privileged systemctl call without prompting; its chatter goes to the log. A
+// call that outlasts systemctlWait fails and is left behind: it is root's, so troupe cannot end
+// it. Detached, it runs in its own process group, as msb calls do.
 func (a *Agent) systemctl(args ...string) error {
 	log, err := openLog(a.Runner.Log)
 	if err != nil {
@@ -226,53 +216,26 @@ func (a *Agent) systemctl(args ...string) error {
 	defer log.Close()
 	cmd := exec.Command("sudo", append([]string{"-n", "systemctl"}, args...)...)
 	cmd.Stdout, cmd.Stderr = log, log
+	if a.Runner.Detached {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
 	fmt.Fprintf(log, "$ sudo -n systemctl %s\n", strings.Join(args, " "))
-	return cmd.Run()
-}
-
-// mainPID is the unit's main PID; 0 means it is not running.
-func (a *Agent) mainPID() string {
-	out, err := exec.Command("systemctl", "show", "-p", "MainPID", "--value", a.Unit()).Output()
-	if err != nil {
-		return ""
+	if err := cmd.Start(); err != nil {
+		return err
 	}
-	return strings.TrimSpace(string(out))
-}
-
-func (a *Agent) active() bool {
-	out, _ := exec.Command("systemctl", "is-active", a.Unit()).Output()
-	return strings.TrimSpace(string(out)) == "active"
-}
-
-// unitUp reports whether an agent's gateway unit is active or starting.
-// UnitUp reports whether an agent's gateway unit is up (active, activating or reloading): with
-// Restart=always it boots the agent's VM again within seconds even while that VM is stopped.
-func UnitUp(name string) bool { return unitUp(name) }
-
-func unitUp(name string) bool {
-	// An agent has one of the two units, by its backend; the other's instance is never loaded.
-	for _, unit := range []string{"hermes-gateway@" + name + ".service", MicroUnitPrefix + name + ".service"} {
-		out, _ := exec.Command("systemctl", "is-active", unit).Output()
-		state := strings.TrimSpace(string(out))
-		if state == "active" || state == "activating" || state == "reloading" {
-			return true
-		}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(systemctlWait):
+		fmt.Fprintf(log, "not finished after %s\n", systemctlWait)
+		return errors.New("systemctl did not finish in time")
 	}
-	return false
-}
-
-// vmStopped: the sandbox is absent or stopped, and no VM process is left. No guest exec.
-func (a *Agent) vmStopped(ctx context.Context) bool {
-	records, err := a.Runner.Inventory(ctx)
-	if err != nil {
-		return false
-	}
-	record, exists := records[a.Name]
-	return (!exists || record.Status == "stopped") && a.vmGone(a.Name)
 }
 
 // call runs a guest job and decodes its last output line as JSON. The result is nil when that
-// line is not a JSON object; the error is the run's own (nonzero exit, timeout, probe), or
+// line is not a JSON object; the error is the run's own (nonzero exit, timeout), or
 // ErrInterrupted when the operator interrupted it.
 func (a *Agent) call(ctx context.Context, timeout time.Duration, job string, args ...string) (map[string]any, error) {
 	out, err := guest.RunWithin(ctx, a.Runner, timeout, a.Name, job, args...)

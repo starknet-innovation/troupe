@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"time"
 )
 
 // Ask makes sudo usable without a prompt for what follows. A sudo that already runs commands
@@ -14,8 +15,10 @@ import (
 // which a user with no password (EC2's ubuntu) can never give, so -v comes only second. A cached
 // credential is still refreshed, without a prompt, as -v did.
 func Ask(ctx context.Context, stdin io.Reader) error {
-	if exec.CommandContext(ctx, "sudo", "-n", "true").Run() == nil {
-		exec.CommandContext(ctx, "sudo", "-n", "-v").Run() // NOPASSWD under sudo-rs refuses it: harmless
+	quiet, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if exec.CommandContext(quiet, "sudo", "-n", "true").Run() == nil {
+		exec.CommandContext(quiet, "sudo", "-n", "-v").Run() // NOPASSWD under sudo-rs refuses it: harmless
 		return nil
 	}
 	verify := exec.CommandContext(ctx, "sudo", "-v")

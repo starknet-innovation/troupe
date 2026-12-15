@@ -6,9 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -18,8 +15,6 @@ import (
 	"github.com/starknet-innovation/troupe/internal/config"
 	"github.com/starknet-innovation/troupe/internal/help"
 	"github.com/starknet-innovation/troupe/internal/published"
-	"github.com/starknet-innovation/troupe/internal/registry"
-	"github.com/starknet-innovation/troupe/internal/sbx"
 	"github.com/starknet-innovation/troupe/internal/secret"
 )
 
@@ -62,11 +57,10 @@ func renderCreateHelp(typ, summary string, kit *published.Kit, notes []string) s
 		{Name: "soul", Value: "FILE", Desc: "The agent's SOUL.md.", Default: "the kit's, or Hermes's own when the kit has none"},
 		{Name: "avatar", Value: "PATH|URL", Desc: "Profile picture: a PNG or JPEG file, or an https address.", Default: "none"},
 		{Name: "force", Desc: "Create even over the machine's resource budget.", Default: "ask"},
-		{Name: "backend", Value: "sbx|microsandbox", Desc: "What runs the agent's VM; it cannot be changed later.", Default: "sbx"},
 	}
 	c.Notes = append(append([]string{}, notes...),
 		"Asks for sudo first.",
-		"The first time, also asks for a registry token when the registry needs one to read the kits.",
+		"Asks for a registry token when this machine's Docker has no login that can read the kits.",
 		"If it stops partway, run it again: it resumes.",
 	)
 	return help.Render(c)
@@ -156,9 +150,8 @@ func createCommand(e env, args []string) int {
 		set.StringVar(&f.name, "name", "", "")
 		set.StringVar(&f.soul, "soul", "", "")
 		set.StringVar(&f.avatar, "avatar", "", "")
-		f.sizes.register(set)
+		f.sizes.register(set, true)
 		set.BoolVar(&f.force, "force", false, "")
-		set.StringVar(&f.backend, "backend", "", "")
 	})
 	if !ok {
 		return code
@@ -172,7 +165,7 @@ func createCommand(e env, args []string) int {
 	if err := f.sizes.inRange(); err != nil {
 		return usageError(e, createHelp, "create: %v", err)
 	}
-	return createPublished(e, rest[0], f)
+	return createAgent(e, rest[0], f)
 }
 
 // budgetMode is whether a transaction checks the machine's budget first: not at all (a read
@@ -220,10 +213,7 @@ func runTransaction(e env, command, name string, mode budgetMode, run func(*agen
 	if err != nil {
 		return fail(e, err)
 	}
-	reg, _, err := e.registry()
-	if err != nil {
-		return fail(e, err)
-	}
+	reg := e.registry()
 	kit, err := agent.ReadKit(reg, name)
 	if err != nil {
 		return fail(e, err)
@@ -237,15 +227,12 @@ func runTransaction(e env, command, name string, mode budgetMode, run func(*agen
 			return a.Report(budgetFailure(err))
 		}
 	}
-	store, err := agentStore(e, name, a)
+	store, err := agentStore(e, name)
 	if err != nil {
 		return fail(e, err)
 	}
 	machine, _ := config.LoadMachine()
-	err = run(a, agent.RecreateOptions{Kit: kit, Secrets: store,
-		Units: func() error {
-			return unitsLoaded(reg.Names, func(name string) bool { return agentBackend(e, name) == sbx.Microsandbox })
-		}, CollectorTimer: machine.CollectorTimer})
+	err = run(a, agent.RecreateOptions{Kit: kit, Secrets: store, Units: unitsCurrent, CollectorTimer: machine.CollectorTimer})
 	var f secret.Failure
 	if errors.As(err, &f) {
 		err = agent.Failure{Step: command, Class: f.Class}
@@ -253,142 +240,11 @@ func runTransaction(e env, command, name string, mode budgetMode, run func(*agen
 	return a.Report(err)
 }
 
-// agentStore is the agent's secrets: his sbxenv.yaml services and his base kit's placeholders.
-func agentStore(e env, name string, a *agent.Agent) (*secret.Store, error) {
-	reg, _, err := e.registry()
+// agentStore is the agent's keys: the services of its kit it was given keys for.
+func agentStore(e env, name string) (*secret.Store, error) {
+	services, err := e.registry().Services(name)
 	if err != nil {
 		return nil, err
 	}
-	base, err := reg.Base(name)
-	if err != nil {
-		return nil, err
-	}
-	native, err := reg.Secrets(name)
-	if err != nil {
-		return nil, err
-	}
-	services, err := secret.Services(name, native, base)
-	if err != nil {
-		return nil, err
-	}
-	// A published agent's kit declares every placeholder service its type may use; the agent has
-	// only those it was given keys for, recorded in its source.json.
-	if registry.IsPublished(base) {
-		folder, err := reg.Folder(name)
-		if err != nil {
-			return nil, err
-		}
-		source, err := readSource(folder)
-		if err != nil {
-			return nil, err
-		}
-		kept := services[:0]
-		for _, s := range services {
-			if !s.Placeholder || contains(source.Services, s.Name) {
-				kept = append(kept, s)
-			}
-		}
-		services = kept
-	}
-	if a.Runner.Micro() {
-		if services, err = microServices(services, base); err != nil {
-			return nil, err
-		}
-	}
-	return &secret.Store{Agent: name, Services: services, Root: secret.DefaultRoot(), Runner: a.Runner,
-		ReadSecret: secret.TerminalReader(e.ctx)}, nil
-}
-
-// nativeVariables are the variables the published kits' native services reach the agent in. A
-// kit's services.json names a native service's hosts but not its variable (for Docker Sandbox
-// the kit's own descriptor does), so the ones the published kits use are named here. A kit with
-// another native service cannot run on microsandbox until its services.json can name one.
-var nativeVariables = map[string]string{"venice": "VENICE_API_KEY", "github": "GH_TOKEN"}
-
-// microServices gives every service what microsandbox needs to inject its key: the variable
-// that holds the placeholder and the hosts the key may go to. A native service's come from
-// the kit's services.json; a placeholder service keeps its own, with microsandbox's
-// own variable to travel in.
-func microServices(services []secret.Service, base string) ([]secret.Service, error) {
-	declared, err := secret.KitServices(base)
-	if err != nil {
-		return nil, err
-	}
-	kit := map[string]secret.KitService{}
-	for _, s := range declared {
-		kit[s.Name] = s
-	}
-	for i, svc := range services {
-		if svc.Placeholder {
-			// Its own variable: the VM's environment holds every secret's, and one named like
-			// the real token would read as a credential the agent has not been given yet.
-			services[i].Carrier = "TROUPE_" + svc.Env
-			continue
-		}
-		k, ok := kit[svc.Name]
-		variable := nativeVariables[svc.Name]
-		if !ok || variable == "" || len(k.Domains) == 0 {
-			return nil, fmt.Errorf("the kit does not say which variable and hosts the %s key is for, so microsandbox cannot inject it", svc.Name)
-		}
-		services[i].Env, services[i].Hosts = variable, k.Domains
-	}
-	return services, nil
-}
-
-// vmUnit is where a microsandbox agent's unit template must be installed.
-var vmUnit = "/etc/systemd/system/" + agent.MicroUnitPrefix + ".service"
-
-// gatewayUnit is where the gateway template must be installed.
-var gatewayUnit = "/etc/systemd/system/hermes-gateway@.service"
-
-// unitsLoaded fails unless the installed gateway template is exactly troupe's render and every
-// agent's gateway unit has loaded troupe's start guard.
-func unitsLoaded(names func() ([]string, error), micro func(name string) bool) error {
-	want, err := renderUnit("hermes-gateway@.service")
-	if err != nil {
-		return err
-	}
-	installed, err := os.ReadFile(gatewayUnit)
-	if err != nil || string(installed) != want {
-		return fmt.Errorf("%s differs from this troupe's: run the installer again", gatewayUnit)
-	}
-	self, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	agents, err := names()
-	if err != nil {
-		return err
-	}
-	microChecked := false
-	for _, name := range agents {
-		unit := "hermes-gateway@" + name + ".service"
-		if micro(name) {
-			unit = agent.MicroUnitPrefix + name + ".service"
-			// The microsandbox template is checked only on a machine that has such an agent.
-			if !microChecked {
-				want, err := renderUnit(agent.MicroUnitPrefix + ".service")
-				if err != nil {
-					return err
-				}
-				installed, err := os.ReadFile(vmUnit)
-				if err != nil || string(installed) != want {
-					return fmt.Errorf("%s differs from this troupe's: run the installer again", vmUnit)
-				}
-				microChecked = true
-			}
-		}
-		out, err := exec.Command("systemctl", "show", unit, "-p", "ExecCondition", "--value").Output()
-		if err != nil || !strings.Contains(string(out), " guard check ") || !strings.Contains(string(out), resolved(self)) {
-			return fmt.Errorf("the start guard is not loaded for %s; run sudo systemctl daemon-reload", name)
-		}
-	}
-	return nil
-}
-
-func resolved(path string) string {
-	if real, err := filepath.EvalSymlinks(path); err == nil {
-		return real
-	}
-	return path
+	return &secret.Store{Agent: name, Services: services, Root: secret.DefaultRoot(), ReadSecret: readSecret(e.ctx)}, nil
 }

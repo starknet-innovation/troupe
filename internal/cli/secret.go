@@ -3,29 +3,31 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"strings"
+	"sort"
 
+	"github.com/starknet-innovation/troupe/internal/agent"
 	"github.com/starknet-innovation/troupe/internal/help"
 	"github.com/starknet-innovation/troupe/internal/progress"
+	"github.com/starknet-innovation/troupe/internal/published"
 	"github.com/starknet-innovation/troupe/internal/registry"
 	"github.com/starknet-innovation/troupe/internal/secret"
 )
 
 var secretHelp = help.Render(help.Command{
-	Summary: "Store an agent's API keys, as strongly as this machine allows, and give its sandbox access to them.",
+	Summary: "Store an agent's API keys, as strongly as this machine allows, and declare them to its VM.",
 	Usage:   []string{"secret set AGENT SERVICE", "secret check AGENT"},
 	Commands: []help.Row{
-		{Name: "set AGENT SERVICE", Desc: "Ask for a key (hidden), store it at the agent's key protection and wire it. Adds or rotates."},
-		{Name: "check AGENT", Desc: "Check every key the agent needs is stored, readable and wired."},
+		{Name: "set AGENT SERVICE", Desc: "Ask for a key (hidden) and store it at the agent's key protection. Adds or rotates."},
+		{Name: "check AGENT", Desc: "Check every key the agent needs is stored and readable, and declared to its VM for its hosts."},
 	},
 	Args: []help.Arg{
 		{Name: "AGENT", Desc: "The agent."},
-		{Name: "SERVICE", Desc: "A service the agent's kit declares, such as venice."},
+		{Name: "SERVICE", Desc: "A service the agent's kit declares, such as github."},
 	},
 	Notes: []string{
-		"set asks for sudo. No command ever shows a key.",
-		"A new service (not a rotated key) needs a sandboxd restart, which stops every VM.",
-		"A rotated key reaches a running agent within five minutes: revoke the old one after that.",
+		"set asks for sudo. No command ever shows a key, and no key ever enters the VM.",
+		"A VM reads its keys when it starts: set lets a running agent finish its work, then restarts its VM.",
+		"Revoke a rotated key's old value once set has finished.",
 	},
 })
 
@@ -45,112 +47,125 @@ func secretCommand(e env, args []string) int {
 	if !(action == "set" && len(rest) == 2 || action == "check" && len(rest) == 1) {
 		return usageError(e, secretHelp, "secret %s: wrong arguments", action)
 	}
-	a, err := lifecycleAgent(e, "secret", rest[0], true)
+	name := rest[0]
+	a, err := lifecycleAgent(e, "secret", name, true)
 	if err != nil {
 		return fail(e, err)
 	}
-	store, err := agentStore(e, rest[0], a)
+	store, err := agentStore(e, name)
 	if err != nil {
 		return fail(e, err)
 	}
-	printer := a.Printer
-	report := func(step string, err error) int {
+	if action == "check" {
+		return secretCheck(e, a, store)
+	}
+
+	service := rest[1]
+	reg := e.registry()
+	// A key for a service the agent's kit declares but the agent was created without: the
+	// service joins the agent's record once its key is stored.
+	svc, added, err := agentService(reg, name, service, store)
+	if err != nil {
+		return fail(e, err)
+	}
+	if agent.Open(name) {
+		return fail(e, fmt.Errorf("an earlier run on %s stopped partway; finish it first (run it again)", name))
+	}
+	// sudo before the key is asked: storing it and restarting the VM's unit both need it.
+	stopSudo, err := askSudo(e.ctx)
+	if err != nil {
+		return fail(e, err)
+	}
+	defer stopSudo()
+	if err := store.Set(e.ctx, service); err != nil {
 		var f secret.Failure
-		if errors.Is(err, secret.ErrInterrupted) {
-			printer.Print(step, progress.Failed, "Interrupted; nothing changed")
+		switch {
+		case errors.Is(err, secret.ErrInterrupted):
+			a.Printer.Print("secret "+service, progress.Failed, "Interrupted; nothing changed")
 			return 130
-		}
-		if errors.As(err, &f) {
-			printer.Print(step, progress.Failed, f.Class)
+		case errors.As(err, &f):
+			a.Printer.Print("secret "+service, progress.Failed, f.Class)
 			return 1
 		}
 		return a.Report(err)
 	}
-
-	if action == "check" {
-		results, err := store.Check(e.ctx)
+	if added {
+		folder, err := reg.Folder(name)
 		if err != nil {
-			return report("secret check", err)
+			return fail(e, err)
 		}
-		failed := 0
-		for _, r := range results {
-			switch {
-			case r.Problem == "" && r.Wired:
-				printer.Print("secret "+r.Service, progress.OK, "Stored, readable, wired")
-			case r.Problem == "":
-				printer.Print("secret "+r.Service, progress.OK, "Stored, readable; the sandbox does not exist yet")
-			default:
-				printer.Print("secret "+r.Service, progress.Failed, r.Problem)
-				failed++
-			}
-		}
-		if failed > 0 {
-			return 1
-		}
-		return 0
-	}
-
-	service := rest[1]
-	// A published agent may take a key for a service its kit declares but it was created
-	// without; the service joins its record only once the key is stored.
-	added, err := kitService(e, rest[0], service, store)
-	if err != nil {
-		return fail(e, err)
-	}
-	wired, newService, err := store.Set(e.ctx, service)
-	if err != nil {
-		return report("secret "+service, err)
-	}
-	if added != "" {
-		if err := addService(added, service); err != nil {
+		if _, err := published.Change(folder, func(rec *registry.Record) { rec.Services = append(rec.Services, service) }); err != nil {
 			return fail(e, err)
 		}
 	}
-	switch {
-	case !wired:
-		printer.Print("secret "+service, progress.OK, "Stored; the sandbox does not exist yet and picks it up when it is created")
-	case newService:
-		printer.Print("secret "+service, progress.OK, "Stored and wired")
-		printer.Print("secret "+service, progress.Action,
-			"This service is new to the running sandbox: it is used only after sandboxd restarts, which stops every VM on the host")
-	default:
-		// sandboxd keeps the key it last read for sbx.KeyRefresh, also after the record is written again.
-		printer.Print("secret "+service, progress.OK, "Stored and wired; the running sandbox uses the new key within five minutes, so keep the old one valid until then")
-	}
-	return 0
+	a.Printer.Print("secret "+service, progress.OK, "Stored")
+	return a.Report(a.Rekey(e.ctx, svc))
 }
 
-// kitService adds to store a placeholder service the published agent's kit declares but the
-// agent has no key for yet, and returns the agent's folder to record it in once the key is stored;
-// "" when there is nothing to add.
-func kitService(e env, name, service string, store *secret.Store) (string, error) {
+// agentService is one of the agent's services by name. A service its kit declares but the
+// agent has no key for yet is added to store (added), to be recorded once its key is stored.
+func agentService(reg registry.Registry, name, service string, store *secret.Store) (svc secret.Service, added bool, err error) {
 	for _, s := range store.Services {
 		if s.Name == service {
-			return "", nil
+			return s, false, nil
 		}
 	}
-	reg, _, err := e.registry()
-	if err != nil {
-		return "", err
-	}
 	base, err := reg.Base(name)
-	if err != nil || !registry.IsPublished(base) {
-		return "", err
+	if err != nil {
+		return svc, false, err
 	}
 	declared, err := secret.KitServices(base)
 	if err != nil {
-		return "", err
+		return svc, false, err
 	}
 	for _, s := range declared {
-		if s.Name == service && s.Delivery == "placeholder" {
-			folder, err := reg.Folder(name)
-			if err != nil {
-				return "", err
-			}
-			store.Services = append(store.Services, secret.Service{Name: s.Name, Placeholder: true, Env: s.Env,
-				Hosts: s.Hosts, Value: strings.ReplaceAll(s.Placeholder, "{agent}", name)})
-			return folder, nil
+		if s.Name == service {
+			store.Services = append(store.Services, s.Service())
+			return s.Service(), true, nil
 		}
 	}
-	return "", nil
+	return svc, false, fmt.Errorf("%s's kit declares no service named %s", name, service)
+}
+
+// secretCheck compares the key store, the agent's services and what msb holds for its VM.
+func secretCheck(e env, a *agent.Agent, store *secret.Store) int {
+	records, err := a.Runner.Inventory(e.ctx)
+	if err != nil {
+		return a.Report(agent.Failure{Step: "secret check", Class: "inventory_unreadable"})
+	}
+	record, exists := records[a.Name]
+	declared := agent.SecretProblems(record, store.Services)
+	failed := 0
+	for _, r := range store.Check() {
+		problem := r.Problem
+		if problem == "" && exists {
+			problem = declared[r.Service]
+		}
+		delete(declared, r.Service)
+		switch {
+		case problem != "":
+			a.Printer.Print("secret "+r.Service, progress.Failed, problem)
+			failed++
+		case exists:
+			a.Printer.Print("secret "+r.Service, progress.OK, "Stored, readable, declared to the VM for its hosts")
+		default:
+			a.Printer.Print("secret "+r.Service, progress.OK, "Stored, readable; the VM does not exist yet")
+		}
+	}
+	// What the VM declares that no service of the agent names.
+	var extra []string
+	for name, problem := range declared {
+		if exists && problem != "" {
+			extra = append(extra, name)
+		}
+	}
+	sort.Strings(extra)
+	for _, name := range extra {
+		a.Printer.Print("secret "+name, progress.Failed, declared[name])
+		failed++
+	}
+	if failed > 0 {
+		return 1
+	}
+	return 0
 }

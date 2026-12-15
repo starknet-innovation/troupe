@@ -1,3 +1,4 @@
+// Package config reads this machine's settings.
 package config
 
 import (
@@ -22,8 +23,7 @@ type Setting struct {
 	stored string
 }
 
-// check accepts a stored value of the right JSON type and shape. A kits folder that has since
-// moved still loads; Resolve reports it when a command needs the kits.
+// check accepts a stored value of the right JSON type and shape.
 func (s Setting) check(value any) error {
 	switch v := value.(type) {
 	case json.Number:
@@ -33,12 +33,6 @@ func (s Setting) check(value any) error {
 		}
 	case string:
 		if s.stored == "string" {
-			if s.Key == "kits" {
-				if !filepath.IsAbs(v) {
-					return errors.New("an absolute folder path")
-				}
-				return nil
-			}
 			_, err := s.parse(v)
 			return err
 		}
@@ -46,9 +40,8 @@ func (s Setting) check(value any) error {
 	return fmt.Errorf("a %s", s.stored)
 }
 
-// Settings lists every machine setting, in the order help and list show them; the dev build
-// adds the kits root second.
-var Settings = withKits([]Setting{
+// Settings lists every machine setting, in the order help and list show them.
+var Settings = []Setting{
 	{
 		Key:     "timezone",
 		stored:  "string",
@@ -87,21 +80,9 @@ var Settings = withKits([]Setting{
 	},
 	boundarySetting("slack-boundary-public", "public"),
 	boundarySetting("slack-boundary-private", "private"),
-})
-
-// devOnly reports whether key is the dev build's kits setting read by a release build, which
-// keeps it in the file (a dev build may share the machine) without reading or checking it.
-func devOnly(key string) bool { return key == "kits" && kitsSetting == nil }
-
-// withKits puts the dev build's kits setting after the first (timezone).
-func withKits(settings []Setting) []Setting {
-	if kitsSetting == nil {
-		return settings
-	}
-	return append(settings[:1:1], append([]Setting{*kitsSetting}, settings[1:]...)...)
 }
 
-// boundarySetting is one Slack channel every published agent must be unable to read or post in
+// boundarySetting is one Slack channel every agent must be unable to read or post in
 // (troupe checks it when it sets up an agent's Slack); unset means no such check.
 func boundarySetting(key, which string) Setting {
 	return Setting{
@@ -132,10 +113,9 @@ const DefaultRegistry = "ghcr.io/starknet-innovation/agents"
 // Machine is this machine's settings; zero values mean unset.
 type Machine struct {
 	Timezone       string // "": the host's zone
-	Kits           string // "": none
 	CollectorTimer string // "": none
 	Registry       string // "": DefaultRegistry
-	// The Slack channels published agents must not reach; "": none.
+	// The Slack channels agents must not reach; "": none.
 	BoundaryPublic, BoundaryPrivate string
 }
 
@@ -181,12 +161,8 @@ func readRaw() (map[string]any, error) {
 		values = map[string]any{}
 	}
 	// Recheck every stored value's type and shape, so a hand edit cannot slip a bad one past
-	// troupe config. Whether the kits folder still exists is checked only where it is used, so
-	// a moved folder never breaks commands that don't need it, such as a unit's ExecStop.
+	// troupe config.
 	for key, value := range values {
-		if devOnly(key) {
-			continue // the dev build's kits root: a release keeps it, unread
-		}
 		if why, ok := retired[key]; ok {
 			return nil, fmt.Errorf("%s: %s is retired: %s; run troupe config unset %s", MachinePath(), key, why, key)
 		}
@@ -211,9 +187,6 @@ func LoadMachine() (Machine, error) {
 	if v, ok := values["timezone"]; ok {
 		machine.Timezone = fmt.Sprint(v)
 	}
-	if v, ok := values["kits"]; ok {
-		machine.Kits = fmt.Sprint(v)
-	}
 	if v, ok := values["collector-timer"]; ok {
 		machine.CollectorTimer = fmt.Sprint(v)
 	}
@@ -230,8 +203,8 @@ func LoadMachine() (Machine, error) {
 	return machine, nil
 }
 
-// DataDir holds what troupe creates for published agents: $XDG_DATA_HOME/troupe, else
-// ~/.local/share/troupe (agents/NAME, each agent's environment; kits/, the published kits' files).
+// DataDir holds what troupe creates for its agents: $XDG_DATA_HOME/troupe, else
+// ~/.local/share/troupe (agents/NAME, each agent's record and seeds; kits/, the kits' files).
 func DataDir() string {
 	base := os.Getenv("XDG_DATA_HOME")
 	if base == "" {
@@ -287,11 +260,14 @@ func Set(key, text string) error {
 }
 
 // retired settings: a file may still hold one, which only unset accepts.
-var retired = map[string]string{"max-running-agents": "the resource budget replaces it"}
+var retired = map[string]string{
+	"max-running-agents": "the resource budget replaces it",
+	"kits":               "troupe has no kits root: every agent comes from a published kit",
+}
 
 // Unset removes one setting, returning it to its default. It also removes a retired one.
 func Unset(key string) error {
-	if _, gone := retired[key]; gone || devOnly(key) {
+	if _, gone := retired[key]; gone {
 		return unsetRetired(key)
 	}
 	if _, err := lookup(key); err != nil {

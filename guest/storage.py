@@ -1,8 +1,11 @@
-"""storage ROOT_GIB DOCKER_GIB HOST_WORKSPACE|-
+"""storage
 
-The VM's disks and mounts match its declared storage exactly: the root and Docker disk
-sizes, a Docker mount only when declared, no host folder but the declared workspace, and no
-SSH agent socket forwarded from the host.
+The VM's sizes match what its agent declares. Reads request.json:
+
+    {"cpus": 8, "memory_gib": 12, "root_gib": 200, "docker_gib": 50, "runtime_mounts": ["/.msb"]}
+
+The CPUs and memory; the root and Docker disk sizes; a Docker mount only when declared; no host
+folder but the VM runtime's own mounts; and no SSH agent socket forwarded from the host.
 """
 import json
 import os
@@ -13,7 +16,15 @@ import sys
 GIB = 1024 ** 3
 
 
-def check(root_gib, docker_gib, host_workspace='', runtime_mounts=()):
+def compute(cpus, memory_gib, meminfo=Path("/proc/meminfo")):
+    """The VM has the declared CPUs and memory (the kernel keeps up to 5% of it for itself)."""
+    assert os.cpu_count() == cpus, "step=storage class=cpu_count_mismatch"
+    total = next(int(line.split()[1]) for line in meminfo.read_text().splitlines() if line.startswith("MemTotal:"))
+    declared = memory_gib * 1024 * 1024  # KiB
+    assert declared * 0.95 <= total <= declared, "step=storage class=memory_mismatch"
+
+
+def check(root_gib, docker_gib, runtime_mounts=()):
     """runtime_mounts are the VM runtime's own host mounts (microsandbox's /.msb, which holds
     the VM's root filesystem and its CA): expected, and never the agent's files."""
     devices = json.loads(subprocess.check_output(
@@ -39,21 +50,23 @@ def check(root_gib, docker_gib, host_workspace='', runtime_mounts=()):
         target = left.split()[4].replace("\\040", " ")
         if right.split()[0] == "virtiofs" and Path(target).is_dir() and target not in runtime_mounts:
             host_directories.append(target)
-    assert host_directories == ([host_workspace] if host_workspace else []), \
-        "step=storage class=unexpected_host_directory_mount"
-    assert Path(host_workspace or "/home/agent/workspace").is_dir(), "step=storage class=workspace_missing"
+    assert not host_directories, "step=storage class=unexpected_host_directory_mount"
+    assert Path("/home/agent/workspace").is_dir(), "step=storage class=workspace_missing"
     ssh_socket = os.environ.get("SSH_AUTH_SOCK")
     assert not (ssh_socket and Path(ssh_socket).exists()), "step=storage class=ssh_agent_socket_present"
-    return {"step": "storage", "status": "passed", "root_gib": root_gib,
-            "docker_gib": docker_gib, "host_workspaces": host_directories}
+    return {"step": "storage", "status": "passed", "root_gib": root_gib, "docker_gib": docker_gib}
 
 
-def main(argv):
-    if len(argv) != 3:
-        print("usage: storage ROOT_GIB DOCKER_GIB HOST_WORKSPACE|-", file=sys.stderr)
+def main(argv, request=None):
+    if argv:
+        print("usage: storage", file=sys.stderr)
         return 2
+    if request is None:
+        request = json.loads((Path(__file__).resolve().parent / "request.json").read_text())
     try:
-        result = check(int(argv[0]), int(argv[1]), '' if argv[2] == '-' else argv[2])
+        compute(request["cpus"], request["memory_gib"])
+        result = check(request["root_gib"], request["docker_gib"],
+                       runtime_mounts=tuple(request.get("runtime_mounts", ())))
     except AssertionError as error:
         # The message is `step=storage class=NAME`; report only the class.
         print(json.dumps({"step": "storage", "status": "failed", "class": str(error).rpartition("class=")[2]}))

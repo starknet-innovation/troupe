@@ -3,15 +3,18 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/starknet-innovation/troupe/internal/agent"
 	"github.com/starknet-innovation/troupe/internal/progress"
-	"github.com/starknet-innovation/troupe/internal/sbx"
+	"github.com/starknet-innovation/troupe/internal/registry"
+	"github.com/starknet-innovation/troupe/internal/secret"
 )
 
 // lifecycleAgentForTest is an agent that only prints, into a buffer.
@@ -65,68 +68,208 @@ func TestAnUpgradeKeepsTheSlackApp(t *testing.T) {
 	}
 }
 
-// A key the new version needs that cannot be given in place (a native one, a Slack token) is
-// refused before anything is asked or stored.
-func TestAnUpgradeRefusesAKeyItCannotAdd(t *testing.T) {
+// A Slack token the new version requires cannot be given in place: the upgrade is refused
+// before anything is asked or stored. Any other required key is asked, stored and recorded.
+func TestAnUpgradeAsksForANewRequiredKeyButNeverASlackToken(t *testing.T) {
 	h, _ := home(t)
-	folder, kit := filepath.Join(h, "agent"), filepath.Join(h, "kit")
-	os.MkdirAll(folder, 0o700)
+	folder := publishedAgent(t, h)
+	fileTier(t, h)
+	kit := filepath.Join(h, "kit")
 	os.MkdirAll(kit, 0o700)
-	os.WriteFile(filepath.Join(folder, "sbxenv.yaml"), []byte("name: jane\nkits:\n  - \"x\"\n  - \".\"\n\nsecrets:\n  venice:\n    command: c\n    refresh: 5m\n"), 0o600)
-	for services, want := range map[string]string{
-		`{"services":[{"name":"venice","prompt":"V","help":"The provider key, from its site.","required":true,"delivery":"native","domains":["api.venice.ai"]},{"name":"search","prompt":"S","help":"A search key, from its site.","required":true,"delivery":"native","domains":["api.search.example"]}]}`: "requires a search key",
-		`{"services":[{"name":"slack-bot","prompt":"B","required":true,"slack":true,"delivery":"placeholder","env":"SLACK_BOT_TOKEN","hosts":["slack.com"],"placeholder":"sbx-cs-{agent}-slack-bot"}]}`:                                                                                                     "requires a slack-bot key",
-	} {
-		os.WriteFile(filepath.Join(kit, "services.json"), []byte(services), 0o600)
-		a, _ := lifecycleAgentForTest(t)
-		err := upgradeKeys(env{}, a, folder, kit, "jane", source{Services: []string{}}, sbx.Runner{})
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Fatalf("err %v", err)
-		}
+	asked := 0
+	defer func(saved func(context.Context) func(string) ([]byte, error)) { readSecret = saved }(readSecret)
+	readSecret = func(context.Context) func(string) ([]byte, error) {
+		return func(string) ([]byte, error) { asked++; return []byte("a-test-value"), nil }
+	}
+	current := record(t, folder)
+	a, out := lifecycleAgentForTest(t)
+	e := env{ctx: context.Background(), out: out, err: out}
+
+	os.WriteFile(filepath.Join(kit, "services.json"), []byte(`{"services":[
+ {"name":"search","prompt":"Search key","required":true,"env":"SEARCH_API_KEY","hosts":["search.example.com"]},
+ {"name":"slack-app","prompt":"App token","required":true,"slack":true,"env":"SLACK_APP_TOKEN","hosts":["slack.com"]}]}`), 0o600)
+	_, err := upgradeKeys(e, a, kit, "jane", registry.Record{Services: []string{"search"}})
+	if err == nil || !strings.Contains(err.Error(), "requires a slack-app key") || asked != 0 {
+		t.Fatalf("asked %d, err %v", asked, err)
+	}
+
+	// The services the agent has are not asked again.
+	os.WriteFile(filepath.Join(kit, "services.json"), []byte(`{"services":[
+ {"name":"model","prompt":"Model key","required":true,"env":"MODEL_API_KEY","hosts":["api.example.com"]},
+ {"name":"search","prompt":"Search key","required":true,"env":"SEARCH_API_KEY","hosts":["search.example.com"]},
+ {"name":"extra","prompt":"Extra key","env":"EXTRA_API_KEY","hosts":["extra.example.com"]}]}`), 0o600)
+	added, err := upgradeKeys(e, a, kit, "jane", current)
+	if err != nil || asked != 1 || strings.Join(added, ",") != "search" {
+		t.Fatalf("asked %d, added %v, err %v\n%s", asked, added, err, out)
+	}
+	if info, err := os.Stat(filepath.Join(h, ".local/state/credentials/jane/search.key")); err != nil || info.Mode().Perm() != 0o400 {
+		t.Fatalf("the key: %v", err)
 	}
 }
 
-// A move left partway is finished first: upgrade refuses before asking for sudo or changing
-// the pin.
-func TestUpgradeRefusesAnOpenTransactionFirst(t *testing.T) {
+// A move left partway is resumed by upgrade itself, on the version it pinned: no registry is
+// asked for a newer one, and the record keeps its pin.
+func TestUpgradeResumesAnOpenMoveBeforeLookingForAVersion(t *testing.T) {
 	h, bin := home(t)
 	folder := publishedAgent(t, h)
-	os.WriteFile(filepath.Join(folder, "source.json"), []byte(`{"reference":"ghcr.io/example/hermes:1.2.0","type":"hermes","version":"1.2.0","services":[]}`), 0o600)
-	before, _ := os.ReadFile(filepath.Join(folder, "sbxenv.yaml"))
+	before := record(t, folder)
 	os.MkdirAll(filepath.Join(h, ".local/state/sandbox-replacements/jane/current"), 0o700)
-	if code, _, errs := run("upgrade", "jane"); code != 1 || !strings.Contains(errs, "stopped partway; finish it first (troupe resize jane resumes a move)") {
-		t.Fatalf("exit %d: %s", code, errs)
+	code, out, errs := run("upgrade", "jane")
+	if !strings.Contains(out+errs, "Resuming the move that stopped partway") {
+		t.Fatalf("exit %d: %s%s", code, out, errs)
 	}
-	if _, err := os.Stat(filepath.Join(bin, "sudo-calls")); err == nil {
-		t.Fatal("asked for sudo before refusing")
+	if _, err := os.Stat(filepath.Join(bin, "sudo-calls")); err != nil {
+		t.Fatal("a resumed move did not ask for sudo")
 	}
-	if after, _ := os.ReadFile(filepath.Join(folder, "sbxenv.yaml")); string(after) != string(before) {
-		t.Fatal("a refused upgrade changed the pin")
+	if _, err := os.Stat(filepath.Join(bin, "calls")); err == nil {
+		t.Fatal("a resumed move asked the registry")
+	}
+	if after := record(t, folder); after.Reference != before.Reference || after.Version != before.Version {
+		t.Fatalf("the pin changed: %+v", after)
 	}
 	if code, out, _ := run("upgrade", "--help"); code != 0 || !strings.Contains(out, "troupe upgrade AGENT [flags]") || !strings.Contains(out, "  --force ") {
 		t.Fatalf("help: exit %d: %s", code, out)
 	}
 }
 
+// newerKit is hermes 1.3.0, which requires two services 1.2.0 does not declare as such, already
+// read from the registry that the fake docker answers for.
+func newerKit(t *testing.T, h, bin string) (reference string) {
+	t.Helper()
+	reference = strings.Replace(janeKit, "1.2.0", "1.3.0", 1)
+	kit := filepath.Join(h, ".local/share/troupe/kits/hermes-1.3.0")
+	for name, text := range map[string]string{
+		"kit.json":                       `{"reference":"` + reference + `","type":"hermes","version":"1.3.0","hermes":"0.22.2","format":2}`,
+		"files/home/.hermes/config.yaml": "x\n",
+		"services.json": `{"services":[
+ {"name":"model","prompt":"Model key","required":true,"env":"MODEL_API_KEY","hosts":["api.example.com"]},
+ {"name":"slack-bot","prompt":"Bot token","required":true,"slack":true,"env":"SLACK_BOT_TOKEN","hosts":["slack.com","files.slack.com"]},
+ {"name":"maps","prompt":"Maps key","required":true,"env":"MAPS_API_KEY","hosts":["maps.example.com"]},
+ {"name":"mail","prompt":"Mail key","required":true,"env":"MAIL_API_KEY","hosts":["mail.example.com"]}]}`,
+	} {
+		os.MkdirAll(filepath.Dir(filepath.Join(kit, name)), 0o700)
+		os.WriteFile(filepath.Join(kit, name), []byte(text), 0o600)
+	}
+	os.WriteFile(filepath.Join(bin, "docker"), []byte("#!/bin/sh\necho \"docker $*\" >> \""+bin+"/calls\"\n"+
+		"[ \"$1\" = image ] && echo 1.3.0 0.22.2\nexit 0\n"), 0o755)
+	return reference
+}
+
+// However an upgrade that asked for new keys ends before its move began, the agent's record is
+// the one from before: never a service its pinned kit lacks, which every later command refuses.
+func TestAnUpgradeThatNeverMovedLeavesTheRecordAsItWas(t *testing.T) {
+	for title, c := range map[string]struct {
+		second error // what the second key's prompt ends with
+		want   string
+	}{
+		"a Ctrl+C at the second key":   {secret.ErrInterrupted, "Interrupted"},
+		"the move refuses to begin":    {nil, "units_not_installed"},
+		"the second key is not stored": {errors.New("no terminal"), "no terminal"},
+	} {
+		t.Run(title, func(t *testing.T) {
+			h, bin := home(t)
+			folder := publishedAgent(t, h)
+			fileTier(t, h, "model", "slack-bot")
+			newerKit(t, h, bin)
+			janeVM(t, bin)
+			// sudo, which the move asks as it begins, keeps the record as it was then.
+			os.WriteFile(filepath.Join(bin, "sudo"), []byte("#!/bin/sh\ncp '"+folder+"/agent.json' '"+bin+"/agent.json'\n"), 0o755)
+			before := record(t, folder)
+			asked := 0
+			defer func(saved func(context.Context) func(string) ([]byte, error)) { readSecret = saved }(readSecret)
+			readSecret = func(context.Context) func(string) ([]byte, error) {
+				return func(string) ([]byte, error) {
+					if asked++; asked == 2 && c.second != nil {
+						return nil, c.second
+					}
+					return []byte("a-test-value"), nil
+				}
+			}
+			code, out, errs := run("upgrade", "jane", "--force")
+			if code == 0 || asked != 2 || !strings.Contains(out+errs, c.want) {
+				t.Fatalf("exit %d, asked %d: %s%s", code, asked, out, errs)
+			}
+			if after := record(t, folder); !reflect.DeepEqual(after, before) {
+				t.Fatalf("the record changed: %+v", after)
+			}
+			if _, _, errs := run("secret", "check", "jane"); strings.Contains(errs, "declares no service") {
+				t.Fatalf("the agent is unusable: %s", errs)
+			}
+			if upgradeMark("jane") != "" {
+				t.Fatal("the upgrade's mark stayed")
+			}
+			// The move itself had the new version and both its services.
+			if moved := record(t, bin); c.second == nil && (moved.Version != "1.3.0" || strings.Join(moved.Services, ",") != "model,slack-bot,maps,mail") {
+				t.Fatalf("the move ran with %+v", moved)
+			}
+		})
+	}
+}
+
+// An upgrade killed between its pin and its move is on the new version in its record only: the
+// next run moves it, and does not take it for an agent already on the latest.
+func TestAnUpgradeKilledAfterItsPinStillMoves(t *testing.T) {
+	h, bin := home(t)
+	folder := publishedAgent(t, h)
+	reference := newerKit(t, h, bin)
+	rec := record(t, folder)
+	rec.Reference, rec.Version = reference, "1.3.0"
+	registry.WriteRecord(folder, rec)
+	// The mark of an upgrade to another version, which was never pinned, resumes nothing.
+	markUpgrade("jane", markMove("registry.example/kits/hermes:9.9.9"))
+	if _, out, _ := run("upgrade", "jane", "--force"); strings.Contains(out, "Resuming") || !strings.Contains(out, "already on hermes 1.3.0") {
+		t.Fatalf("a stale mark: %s", out)
+	}
+	markUpgrade("jane", markMove(reference))
+	if _, out, errs := run("upgrade", "jane", "--force"); !strings.Contains(out, "Resuming the move that stopped partway") || !strings.Contains(out, "Moving Jane into a new VM") {
+		t.Fatalf("%s%s", out, errs)
+	}
+	if upgradeMark("jane") != markMove(reference) {
+		t.Fatal("a move that failed again lost its mark")
+	}
+}
+
 // On the latest version already, an upgrade leaves the agent's skills alone; only an upgrade
-// that stopped before its seed step (its pending mark left) goes on to the seeds.
+// that stopped before its seed step goes on to the seeds, and keeps its mark until they match.
 func TestAnUpgradeOnTheLatestVersionLeavesTheAgent(t *testing.T) {
-	home(t)
-	pending := agent.LogFile("jane", "upgrade-seeds-pending")
-	a, out := lifecycleAgentForTest(t)
-	e := env{ctx: context.Background(), out: out, err: out}
-	if code := alreadyLatest(e, a, "jane", pending); code != 0 || out.Len() != 0 {
-		t.Fatalf("no pending upgrade: exit %d, %s", code, out)
+	h, bin := home(t)
+	folder := publishedAgent(t, h)
+	rec := record(t, folder)
+	rec.Reference, rec.Version = newerKit(t, h, bin), "1.3.0"
+	registry.WriteRecord(folder, rec)
+	if code, out, errs := run("upgrade", "jane", "--force"); code != 0 || !strings.Contains(out, "already on hermes 1.3.0") {
+		t.Fatalf("exit %d: %s%s", code, out, errs)
 	}
-	// Negative control: with the mark, the seed step runs (and fails here: jane is unknown),
-	// and the mark stays for the next run.
-	if err := writePending(pending); err != nil {
-		t.Fatal(err)
+	markUpgrade("jane", markSeeds)
+	if code, out, _ := run("upgrade", "jane", "--force"); code == 0 || !strings.Contains(out, "already on hermes 1.3.0") || upgradeMark("jane") != markSeeds {
+		t.Fatalf("a pending seed step: exit %d, mark %q: %s", code, upgradeMark("jane"), out)
 	}
-	if code := alreadyLatest(e, a, "jane", pending); code == 0 {
-		t.Fatal("a pending upgrade did not go on to its seeds")
+}
+
+// rebuild is the same move on the version the agent has: no registry is asked, its lines say
+// rebuild, and its help says what does not survive.
+func TestRebuildMovesOnThePinnedVersion(t *testing.T) {
+	h, bin := home(t)
+	folder := publishedAgent(t, h)
+	fileTier(t, h, "model", "slack-bot")
+	before := record(t, folder)
+	janeVM(t, bin)
+	code, out, errs := run("rebuild", "jane", "--force")
+	if code != 1 || !strings.Contains(out, "Jane rebuild: started. Moving Jane into a new VM with its state") || !strings.Contains(out+errs, "units_not_installed") {
+		t.Fatalf("exit %d: %s%s", code, out, errs)
 	}
-	if _, err := os.Stat(pending); err != nil {
-		t.Fatal("a failed seed step removed the pending mark")
+	if _, err := os.Stat(filepath.Join(bin, "calls")); err == nil {
+		t.Fatal("a rebuild asked the registry")
+	}
+	if !reflect.DeepEqual(record(t, folder), before) {
+		t.Fatal("the record changed")
+	}
+	if code, _, errs := run("rebuild", "nobody"); code != 2 || !strings.Contains(errs, "nobody") {
+		t.Fatalf("an unknown agent: exit %d: %s", code, errs)
+	}
+	for _, command := range []string{"rebuild", "upgrade"} {
+		if _, out, _ := run(command, "--help"); !strings.Contains(strings.Join(strings.Fields(out), " "), "the Docker disk and the rest of the root disk start empty") {
+			t.Fatalf("%s does not say what it loses: %s", command, out)
+		}
 	}
 }

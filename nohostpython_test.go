@@ -20,7 +20,7 @@ var pythonWord = regexp.MustCompile(`^(.*/)?python[0-9.]*$`)
 var shellWords = regexp.MustCompile(`[\s;&|()'"]+`)
 
 // The one Python troupe names is Hermes's interpreter inside the VM: the Python constant in
-// the guest package, used only by that package to build the sbx exec argument list.
+// the guest package, used only by that package to build the msb exec argument list.
 const (
 	guestFile  = "internal/guest/guest.go"
 	guestConst = "Python"

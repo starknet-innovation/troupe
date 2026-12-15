@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -21,28 +20,25 @@ import (
 	"github.com/starknet-innovation/troupe/internal/agent"
 	"github.com/starknet-innovation/troupe/internal/budget"
 	"github.com/starknet-innovation/troupe/internal/config"
-	"github.com/starknet-innovation/troupe/internal/guard"
+	"github.com/starknet-innovation/troupe/internal/msb"
 	"github.com/starknet-innovation/troupe/internal/progress"
 	"github.com/starknet-innovation/troupe/internal/published"
 	"github.com/starknet-innovation/troupe/internal/registry"
-	"github.com/starknet-innovation/troupe/internal/sbx"
 	"github.com/starknet-innovation/troupe/internal/secret"
 	"github.com/starknet-innovation/troupe/internal/sudo"
 )
 
-// createFlags are create's options for a published agent.
+// createFlags are create's options.
 type createFlags struct {
 	name, soul, avatar string
 	sizes              sizeFlags
 	force              bool
-	// backend is what runs the VM: "sbx" (Docker Sandbox, the default) or "microsandbox".
-	backend string
 }
 
-// createPublished creates a new agent from the latest published TYPE kit: it pins that version,
-// keeps the kit's files, asks for the agent's keys, writes the agent's folder and runs the same
-// create transaction a local agent's does. Run again after a failure, it resumes the transaction.
-func createPublished(e env, typ string, f createFlags) int {
+// createAgent creates a new agent from the latest published TYPE kit: it pins that version,
+// keeps the kit's files, asks for the agent's keys, writes the agent's folder and runs the
+// create transaction. Run again after a failure, it resumes the transaction.
+func createAgent(e env, typ string, f createFlags) int {
 	display, name, err := agentNames(f.name)
 	if err != nil {
 		return usageError(e, createHelp, "create: %v", err)
@@ -55,10 +51,6 @@ func createPublished(e env, typ string, f createFlags) int {
 	}
 	if reservedName(name) {
 		return usageError(e, createHelp, "create: %s is a name troupe reserves", name)
-	}
-	backend, err := createBackend(f.backend)
-	if err != nil {
-		return usageError(e, createHelp, "create: %v", err)
 	}
 	machine, err := config.LoadMachine()
 	if err != nil {
@@ -90,13 +82,10 @@ func createPublished(e env, typ string, f createFlags) int {
 		printer.Print(step, progress.Failed, err.Error())
 		return 1
 	}
-	reg, _, err := e.registry()
-	if err != nil {
-		return fail(e, err)
-	}
+	reg := e.registry()
 	folder := filepath.Join(reg.Data, "agents", name)
 	// A folder troupe wrote and a create that has not finished: resume it.
-	if source, err := readSource(folder); err == nil {
+	if source, err := registry.ReadRecord(folder); err == nil {
 		if source.Type != typ {
 			return report("create", fmt.Errorf("%s is a %s agent, not %s", name, source.Type, typ))
 		}
@@ -105,9 +94,6 @@ func createPublished(e env, typ string, f createFlags) int {
 		}
 		if f.soul != "" || f.avatar != "" || f.sizes.given() {
 			return report("create", errors.New("a resumed creation keeps the sizes, SOUL and picture it began with; run it again without them"))
-		}
-		if f.backend != "" && backend != source.Backend {
-			return report("create", errors.New("a resumed creation keeps the backend it began with; run it again without --backend"))
 		}
 		printer.Print("create", progress.Info, "Resuming the creation of "+name)
 		return runRecreate(e, name, true, askBudget(f.force))
@@ -131,27 +117,16 @@ func createPublished(e env, typ string, f createFlags) int {
 		return fail(e, err)
 	}
 	defer logFile.Close()
-	docker := published.Docker{Log: sbx.LogWriter(logFile)}
-	runner := sbx.Runner{Paths: guard.Default(), Log: logPath, Backend: backend}
+	docker := published.Docker{Log: msb.LogWriter(logFile)}
+	runner := msb.Runner{Log: logPath}
 
-	// No sandbox of this name may exist, troupe's or not: keys are wired by sandbox name.
+	// No VM of this name may exist, troupe's or not: the unit, keys and records go by name.
 	inventory, err := runner.Inventory(e.ctx)
 	if err != nil {
 		return report("create", err)
 	}
 	if _, taken := inventory[name]; taken {
-		return report("create", fmt.Errorf("a sandbox named %s already exists", name))
-	}
-	if runner.Micro() {
-		// Names are shared by both backends: units, keys and records are all kept by name.
-		other := runner
-		other.Backend = ""
-		if inventory, err = other.Inventory(e.ctx); err != nil {
-			return report("create", err)
-		}
-		if _, taken := inventory[name]; taken {
-			return report("create", fmt.Errorf("a Docker Sandbox sandbox named %s already exists", name))
-		}
+		return report("create", fmt.Errorf("a VM named %s already exists", name))
 	}
 	// Claim the name: the agent's keys folder, created exclusively, so a second create of the
 	// same name stops here and this one removes only what it made.
@@ -175,14 +150,8 @@ func createPublished(e env, typ string, f createFlags) int {
 	repository := machine.Registry + "/" + typ
 	host, _, _ := strings.Cut(machine.Registry, "/")
 	printer.Print("kit", progress.Started, "Finding the latest "+repository+" kit")
-	var img published.Image
-	if runner.Micro() {
-		// Docker alone reads the kit: microsandbox gets the VM's image from Docker's build, so
-		// this machine's Docker login must be able to read it.
-		img, err = docker.Resolve(e.ctx, repository)
-	} else {
-		img, err = resolve(e, printer, docker, runner, repository, host)
-	}
+	// Docker reads the kit: the VM's image comes from Docker's build on it.
+	img, err := resolve(e, docker, repository, host)
 	var noKit published.NoKitError
 	if errors.As(err, &noKit) {
 		// Here the type was typed, so a kit the registry does not hold is most likely a typo.
@@ -204,22 +173,6 @@ func createPublished(e env, typ string, f createFlags) int {
 	settings, err := kitSettings(kit)
 	if err != nil {
 		return report("kit", err)
-	}
-	if runner.Micro() {
-		// Before any key is asked: a kit microsandbox cannot inject a key for is refused here.
-		declared, err := secret.KitServices(kit)
-		if err != nil {
-			return report("kit", err)
-		}
-		var natives []secret.Service
-		for _, s := range declared {
-			if s.Delivery == "native" {
-				natives = append(natives, secret.Service{Name: s.Name})
-			}
-		}
-		if _, err := microServices(natives, kit); err != nil {
-			return report("kit", err)
-		}
 	}
 	hasSlack := exists(filepath.Join(kit, "slack-app-manifest.json"))
 	if hasSlack && !exists(filepath.Join(kit, "env")) {
@@ -274,7 +227,7 @@ func createPublished(e env, typ string, f createFlags) int {
 	// The keys, before anything names them, so a failure here leaves nothing behind. Nothing is
 	// written beside the operator: the Slack link carries the manifest, and the icon step names
 	// the picture given with --avatar (a file, or an address to download it from).
-	given, err := askKeys(e, printer, kit, name, display, len(avatar) > 0, runner)
+	given, err := askKeys(e, printer, kit, name, display, len(avatar) > 0)
 	if err != nil {
 		if errors.Is(err, secret.ErrInterrupted) {
 			return report("keys", errors.New("interrupted; nothing was kept"))
@@ -287,50 +240,29 @@ func createPublished(e env, typ string, f createFlags) int {
 		return report("create", err)
 	}
 	if _, err := published.Write(reg.Data, published.Agent{Name: name, DisplayName: display, Image: img, Sizes: sizes, Soul: soul,
-		Natives: given.natives, Services: given.placeholders, Env: agentEnv, SlackEnv: slackEnv,
-		Avatar: avatar, AvatarExt: ext, Created: time.Now(), Backend: backend}); err != nil {
+		Services: given.services, Env: agentEnv, SlackEnv: slackEnv,
+		Avatar: avatar, AvatarExt: ext, Created: time.Now()}); err != nil {
 		return report("create", err)
 	}
 	created = true
 	return runRecreate(e, name, true, skipBudget) // checked above, before the keys
 }
 
-// resolve pins the latest kit. When the registry refuses Docker, or sbx has no credential for a
-// kit that is not public, it asks once for a token that reads the kits and gives it to both.
-func resolve(e env, printer *progress.Printer, docker published.Docker, runner sbx.Runner, repository, host string) (published.Image, error) {
-	// sbx must accept the registry's kits before anything reads one: a fresh sbx does not.
-	if added, err := runner.AllowKitSource(e.ctx, path.Dir(repository)); errors.Is(err, sbx.ErrProbe) {
-		return published.Image{}, err
-	} else if err != nil {
-		return published.Image{}, fmt.Errorf("kit_source_not_allowed: %v", err)
-	} else if added {
-		printer.Print("kit", progress.Info, "Allowed sbx to read kits from "+path.Dir(repository)+"/")
-	}
-	stored, err := published.HasRegistrySecret(e.ctx, runner, host)
-	if err != nil {
-		return published.Image{}, err
-	}
+// resolve pins the latest kit. When the registry refuses Docker and Docker holds no login for
+// it, it asks once for a token that reads the kits and gives it to Docker.
+func resolve(e env, docker published.Docker, repository, host string) (published.Image, error) {
 	img, err := docker.Resolve(e.ctx, repository)
-	// A public kit needs no token: sbx reads it, and its daemon pulls it, without one.
-	if err == nil && (stored || docker.Public(e.ctx, img.Reference)) {
-		return img, nil
+	if !errors.Is(err, published.ErrAccess) {
+		return img, err
 	}
-	if err != nil && !errors.Is(err, published.ErrAccess) {
-		return published.Image{}, err
-	}
-	refused := err != nil
 	// A registry answers alike for a kit it does not hold and one this login may not read, so a
 	// mistyped type lands here too. A login that works is never replaced for it: troupe asks for
 	// a token only when Docker holds none the registry accepts.
-	if refused {
-		if err := keepLogin(e.ctx, docker, host, repository); err != nil {
-			return published.Image{}, err
-		}
+	if err := keepLogin(e.ctx, docker, host, repository); err != nil {
+		return published.Image{}, err
 	}
-	if refused {
-		// Nothing tells a missing kit from one that needs a token: say both before asking.
-		fmt.Fprintf(e.err, "%s could not be read: there is no such kit (check the type's name; Ctrl-C stops), or it needs a token.\n", repository)
-	}
+	// Nothing tells a missing kit from one that needs a token: say both before asking.
+	fmt.Fprintf(e.err, "%s could not be read: there is no such kit (check the type's name; Ctrl-C stops), or it needs a token.\n", repository)
 	fmt.Fprintf(e.err, "%s needs a token that can read its kits (on GitHub: a classic token with read:packages).\n", host)
 	user, err := readLine(e.ctx, "Registry username: ")
 	if err != nil {
@@ -344,9 +276,7 @@ func resolve(e env, printer *progress.Printer, docker published.Docker, runner s
 	if !regexp.MustCompile(`^[A-Za-z0-9-]{1,39}$`).MatchString(user) || len(strings.TrimSpace(string(token))) == 0 {
 		return published.Image{}, errors.New("a username and a token are both needed")
 	}
-	// Docker gets the token only when it was refused, so a working login (one that can also
-	// publish) is never replaced; sbx only when it has none.
-	if err := published.StoreToken(e.ctx, docker, runner, host, user, []byte(strings.TrimSpace(string(token))), refused, !stored); err != nil {
+	if err := docker.Login(e.ctx, host, user, []byte(strings.TrimSpace(string(token)))); err != nil {
 		return published.Image{}, err
 	}
 	img, err = docker.Resolve(e.ctx, repository)
@@ -365,12 +295,10 @@ func keepLogin(ctx context.Context, docker published.Docker, host, repository st
 	return nil
 }
 
-// keys is what create collected: the native services the agent's sbxenv declares, the placeholder
-// services it was given keys for, its Slack manager when its kit has Slack, and the answers to
-// its kit's settings as .env lines.
+// keys is what create collected: the services the agent was given keys for, its Slack manager
+// when its kit has Slack, and the answers to its kit's settings as .env lines.
 type keys struct {
-	natives      []published.Native
-	placeholders []string
+	services     []string
 	slackManager string
 	settings     []string
 }
@@ -380,7 +308,7 @@ var slackMember = regexp.MustCompile(`^[UW][A-Z0-9]{2,}$`)
 // askKeys asks for each service the kit declares, in its order, storing each key at the agent's tier;
 // Enter skips an optional one. At the kit's first Slack service it gives the Slack app's setup
 // first, and after the last one it asks for the agent's Slack manager.
-func askKeys(e env, printer *progress.Printer, kit, name, display string, avatar bool, runner sbx.Runner) (keys, error) {
+func askKeys(e env, printer *progress.Printer, kit, name, display string, avatar bool) (keys, error) {
 	var k keys
 	declared, err := secret.KitServices(kit)
 	if err != nil {
@@ -416,8 +344,10 @@ func askKeys(e env, printer *progress.Printer, kit, name, display string, avatar
 			if s.Required {
 				return k, fmt.Errorf("%s is required", s.Name)
 			}
-		} else if err := k.store(e, s, value, name, runner); err != nil {
+		} else if err := storeKey(e, s, value, name); err != nil {
 			return k, err
+		} else {
+			k.services = append(k.services, s.Name)
 		}
 		if i == lastSlack {
 			if k.slackManager, err = askSlackManager(e, printer); err != nil {
@@ -428,25 +358,11 @@ func askKeys(e env, printer *progress.Printer, kit, name, display string, avatar
 	return k, nil
 }
 
-// store keeps one service's key at the agent's tier, to be wired when the agent is created.
-func (k *keys) store(e env, s secret.KitService, value []byte, name string, runner sbx.Runner) error {
-	svc := secret.Service{Name: s.Name}
-	if s.Delivery == "placeholder" {
-		svc = secret.Service{Name: s.Name, Placeholder: true, Env: s.Env, Hosts: s.Hosts,
-			Value: strings.ReplaceAll(s.Placeholder, "{agent}", name)}
-	}
-	// The name is claimed and no sandbox has it: the key is stored now, wired at creation.
-	store := &secret.Store{Agent: name, Services: []secret.Service{svc}, Root: secret.DefaultRoot(), Runner: runner,
-		ReadSecret: func(string) ([]byte, error) { return value, nil }, Unborn: true}
-	if _, _, err := store.Set(e.ctx, s.Name); err != nil {
-		return err
-	}
-	if s.Delivery == "native" {
-		k.natives = append(k.natives, published.Native{Name: s.Name, Command: store.Command(svc), Domains: s.Domains})
-	} else {
-		k.placeholders = append(k.placeholders, s.Name)
-	}
-	return nil
+// storeKey keeps one service's key at the agent's tier. The VM is given it when it starts.
+func storeKey(e env, s secret.KitService, value []byte, name string) error {
+	store := &secret.Store{Agent: name, Services: []secret.Service{s.Service()}, Root: secret.DefaultRoot(),
+		ReadSecret: func(string) ([]byte, error) { return value, nil }}
+	return store.Set(e.ctx, s.Name)
 }
 
 // readSecret reads a key without echoing it; tests replace it.
@@ -505,7 +421,7 @@ func askSlackManager(e env, printer *progress.Printer) (string, error) {
 }
 
 // kitSettings are the settings the kit asks for, checked before any key is asked: none may set a
-// line the kit's env template sets, or a placeholder service's variable.
+// line the kit's env template sets, or a service's variable.
 func kitSettings(kit string) ([]published.Setting, error) {
 	settings, err := published.ReadSettings(kit)
 	if err != nil || len(settings) == 0 {
@@ -528,15 +444,8 @@ func kitSettings(kit string) ([]published.Setting, error) {
 }
 
 // kitType reports whether a type can name a kit: the last component of a registry repository,
-// starting with a letter, and never a word YAML reads as a value (the type is written into the
-// agent's sbxenv.yaml and its mixin as it is).
-func kitType(name string) bool {
-	switch name {
-	case "true", "false", "null", "yes", "no", "on", "off", "y", "n":
-		return false
-	}
-	return kitTypeName.MatchString(name)
-}
+// starting with a letter.
+func kitType(name string) bool { return kitTypeName.MatchString(name) }
 
 var kitTypeName = regexp.MustCompile(`^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
@@ -618,113 +527,6 @@ func readSoul(path, kit, display string) ([]byte, error) {
 	return []byte(strings.ReplaceAll(string(data), "{agent}", display)), nil
 }
 
-// source is a published agent's source.json.
-type source struct {
-	Reference, Type, Version string
-	CreatedAt                string `json:"created_at"`
-	DisplayName              string `json:"display_name"`
-	Services                 []string
-	// Backend is what runs the agent's VM: "" for Docker Sandbox.
-	Backend string
-}
-
-// createBackend is --backend's value as source.json records it.
-func createBackend(flag string) (string, error) {
-	switch flag {
-	case "", "sbx":
-		return "", nil
-	case sbx.Microsandbox:
-		if !sbx.MicroInstalled() {
-			return "", errors.New("--backend microsandbox needs msb on PATH or in ~/.local/bin")
-		}
-		// The agent's unit starts its VM from troupe's own microsandbox state, never a scratch one.
-		if os.Getenv("TROUPE_MSB_HOME") != "" {
-			return "", errors.New("--backend microsandbox cannot be used with TROUPE_MSB_HOME set")
-		}
-		return sbx.Microsandbox, nil
-	}
-	return "", fmt.Errorf("--backend is sbx or %s", sbx.Microsandbox)
-}
-
-// agentBackend is the backend an agent was created on, from the source.json troupe wrote for
-// it: "" (Docker Sandbox) for every agent without one.
-func agentBackend(e env, name string) string {
-	reg, _, err := e.registry()
-	if err != nil {
-		return ""
-	}
-	s, err := readSource(filepath.Join(reg.Data, "agents", name))
-	if err != nil || s.Backend != sbx.Microsandbox {
-		return ""
-	}
-	return s.Backend
-}
-
-// addService records that a published agent now has a key for one more of its kit's placeholder
-// services, keeping every other field of its source.json as written.
-func addService(folder, service string) error {
-	path := filepath.Join(folder, "source.json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	var fields map[string]any
-	if err := json.Unmarshal(data, &fields); err != nil {
-		return fmt.Errorf("%s: malformed", path)
-	}
-	var services []string
-	if list, ok := fields["services"].([]any); ok {
-		for _, s := range list {
-			if name, ok := s.(string); ok {
-				services = append(services, name)
-			}
-		}
-	}
-	if contains(services, service) {
-		return nil
-	}
-	fields["services"] = append(services, service)
-	out, err := json.MarshalIndent(fields, "", "  ")
-	if err != nil {
-		return err
-	}
-	return replaceFile(path, append(out, '\n'))
-}
-
-// replaceFile writes path's new content beside it (0600, synced) and renames it into place, so
-// the file is never partial.
-func replaceFile(path string, data []byte) error {
-	temporary, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(temporary.Name())
-	if _, err := temporary.Write(data); err != nil {
-		temporary.Close()
-		return err
-	}
-	if err := temporary.Sync(); err != nil {
-		temporary.Close()
-		return err
-	}
-	if err := temporary.Close(); err != nil {
-		return err
-	}
-	return os.Rename(temporary.Name(), path)
-}
-
-func readSource(folder string) (source, error) {
-	var s source
-	data, err := os.ReadFile(filepath.Join(folder, "source.json"))
-	if err != nil {
-		return s, err
-	}
-	if err := json.Unmarshal(data, &s); err != nil || registry.KitFolder("", s.Reference) == "" {
-		return s, fmt.Errorf("%s: malformed", filepath.Join(folder, "source.json"))
-	}
-	return s, nil
-}
-
 // keyTier is the strongest key protection this machine offers; tests replace it.
 var keyTier = secret.DetectHere
 
@@ -767,7 +569,9 @@ func askSudo(ctx context.Context) (stop func(), err error) {
 			case <-done:
 				return
 			case <-time.After(time.Minute):
-				exec.Command("sudo", "-n", "-v").Run()
+				ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				exec.CommandContext(ctx, "sudo", "-n", "-v").Run()
+				cancel()
 			}
 		}
 	}()

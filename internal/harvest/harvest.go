@@ -4,7 +4,6 @@ package harvest
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -20,19 +19,16 @@ import (
 	"time"
 
 	"github.com/starknet-innovation/troupe/internal/agent"
-	"github.com/starknet-innovation/troupe/internal/guard"
 	"github.com/starknet-innovation/troupe/internal/guest"
 	"github.com/starknet-innovation/troupe/internal/help"
-	"github.com/starknet-innovation/troupe/internal/registry"
-	"github.com/starknet-innovation/troupe/internal/sbx"
 )
 
 var harvestHelp = help.Render(help.Command{
 	Summary: "Collect an agent's own skill edits before a reset, reseed or upgrade replaces them.",
 	Usage:   []string{"harvest AGENT"},
-	Args:    []help.Arg{{Name: "AGENT", Desc: "Any agent troupe knows, of the kits root or a published kit."}},
+	Args:    []help.Arg{{Name: "AGENT", Desc: "An agent troupe created."}},
 	Notes: []string{
-		"Read only: never changes the seeds or the agent. Runs the sandboxd probe before any sbx call.",
+		"Read only: never changes the seeds or the agent, which must be running.",
 		"Prints one status line per file; writes the diffs under ~/.cache/hermes-skill-harvest/AGENT/.",
 		"Blending the lessons into the kit's skills is yours. A refusal prints \"blocked CLASS\".",
 	},
@@ -73,12 +69,9 @@ func harvestCommand(e env, args []string) int {
 }
 
 // nextStep tells the user what follows a harvest: troupe collects, and blending the lessons
-// into the kit's skills is theirs (by hand or with an LLM); troupe then replaces the agent's skills.
-func nextStep(reg registry.Registry, name, baseKit string) string {
-	if folder, err := reg.Folder(name); err == nil && filepath.Dir(folder) == filepath.Join(reg.Data, "agents") {
-		return "next: blend the lessons worth keeping into the kit's skills (by hand or with an LLM), publish a new version of the kit, then run troupe upgrade " + name
-	}
-	return "next: blend the lessons worth keeping into the skills under " + filepath.Join(baseKit, "files/home/.hermes") + " (by hand or with an LLM), then run troupe reseed skills " + name
+// into the kit's skills is theirs (by hand or with an LLM); an upgrade then replaces the agent's skills.
+func nextStep(name string) string {
+	return "next: blend the lessons worth keeping into the kit's skills (by hand or with an LLM), publish a new version of the kit, then run troupe upgrade " + name
 }
 
 func cleanSkillPath(rel string) bool {
@@ -332,11 +325,7 @@ func harvest(e env, name string) ([]string, error) {
 		return nil, failure("malformed_agent_name")
 	}
 	// Skills are seeded by the agent's base kit; only skills are harvested.
-	reg, err := e.registry()
-	if err != nil {
-		return nil, failure("unregistered_or_unresolvable_agent")
-	}
-	baseKit, err := reg.Base(name)
+	baseKit, err := e.registry().Base(name)
 	if err != nil {
 		return nil, failure("unregistered_or_unresolvable_agent")
 	}
@@ -365,22 +354,11 @@ func harvest(e env, name string) ([]string, error) {
 	}
 	sort.Strings(paths)
 
-	// The sandboxd probe and the pair guard (troupe guard probe and check) before any sbx call.
-	probe := e.tools.runner.Probe
-	if probe == nil {
-		probe = func(ctx context.Context) error { return guard.Probe(ctx, e.tools.runner.Paths) }
-	}
-	if probe(e.ctx) != nil || guard.Suspended(e.tools.runner.Paths, name) {
-		return nil, failure("sandbox_preflight_failed")
-	}
 	records, err := e.tools.runner.Inventory(e.ctx)
-	if errors.Is(err, sbx.ErrProbe) {
-		return nil, failure("sandbox_preflight_failed")
-	}
 	if current := records[name].ID; err != nil || current == "" || current != newID(vm.Path) {
 		return nil, failure("running_vm_is_not_the_last_reseed_or_migrate")
 	}
-	// sbx exec would boot a stopped VM: an agent is read only while it runs.
+	// msb exec would boot a stopped VM: an agent is read only while it runs.
 	if records[name].Status != "running" {
 		return nil, failure("agent_not_running")
 	}
@@ -562,7 +540,7 @@ func harvest(e env, name string) ([]string, error) {
 	}
 	if count := len(summary.Files) + len(summary.Overwritten); count > 0 {
 		lines = append(lines, fmt.Sprintf("scratch %s files=%d", scratch, count))
-		lines = append(lines, nextStep(reg, name, baseKit))
+		lines = append(lines, nextStep(name))
 	} else {
 		lines = append(lines, "no agent skill edits to review")
 	}

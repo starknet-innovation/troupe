@@ -28,39 +28,26 @@ func usage() string {
 		}
 	}
 	return help.Render(help.Command{
-		Summary:  "Manage Hermes agents, each in its own Docker Sandbox.",
-		Usage:    []string{globalUsage + "COMMAND [arguments]"},
+		Summary:  "Manage Hermes agents, each in its own microVM (microsandbox).",
+		Usage:    []string{"COMMAND [arguments]"},
 		Commands: commands,
-		Flags:    globalFlags,
 		Notes:    []string{"Run \"troupe COMMAND --help\" for a command's help."},
 	})
 }
 
-// env is what every command gets: streams, the kits root flag and a cancelable context.
+// env is what every command gets: streams and a cancelable context.
 type env struct {
 	ctx      context.Context
 	out, err io.Writer
-	kitsFlag string
 }
 
-// kits resolves the kits root lazily, so commands that need none (version, units) work anywhere.
-// A release build has none.
-func (e env) kits() (config.Kits, error) {
-	return resolveKits(e.kitsFlag)
-}
-
-// registry is every agent: the local kits root's, if one is named, and the published ones
-// troupe created. No kits root is normal (an end user has none).
-func (e env) registry() (registry.Registry, config.Kits, error) {
-	kits, err := e.kits()
-	if errors.Is(err, config.ErrNoKits) {
-		err = nil
-	}
-	reg := registry.Registry{Root: kits.Root, Data: config.DataDir()}
-	if machine, loadErr := config.LoadMachine(); loadErr == nil {
+// registry is every agent troupe created, each from a published kit.
+func (e env) registry() registry.Registry {
+	reg := registry.Registry{Data: config.DataDir()}
+	if machine, err := config.LoadMachine(); err == nil {
 		reg.Boundary = [2]string{machine.BoundaryPublic, machine.BoundaryPrivate}
 	}
-	return reg, kits, err
+	return reg
 }
 
 type command func(e env, args []string) int
@@ -82,18 +69,17 @@ var commandList = sorted(append([]entry{
 	{"doctor", "check whether this machine can host agents", doctorCommand, false},
 	{"delete", "remove an agent entirely: its VM, keys and records; the name is free again", deleteCommand, false},
 	{"drain", "let an agent finish its current work before a stop (called by stop)", drainCommand, true},
-	{"gateway", "stop an agent's gateway inside its VM (the gateway unit's ExecStop)", gatewayCommand, true},
-	{"guard", "probe sandboxd before using sbx", guardCommand, false},
-	{"vm", "start or stop a microsandbox agent's VM (its unit's ExecStart and ExecStop)", vmCommand, true},
+	{"vm", "start or stop an agent's VM (its unit's ExecStart and ExecStop)", vmCommand, true},
+	{"rebuild", "move an agent into a new VM on the same kit version, keeping Hermes's state and the workspace", rebuildCommand, false},
 	{"reset", "factory reset: start an agent fresh from its kit, keeping it and its keys", resetCommand, false},
-	{"resize", "change an agent's CPUs, memory or disk, keeping everything it has", resizeCommand, false},
+	{"resize", "change an agent's CPUs, memory or root disk in place", resizeCommand, false},
 	{"restart", "restart an agent gracefully and wait until it is back", restartCommand, false},
-	{"secret", "store an agent's API keys and give its sandbox access", secretCommand, false},
+	{"secret", "store an agent's API keys and declare them to its VM", secretCommand, false},
 	{"start", "start an agent and keep it starting at boot", startCommand, false},
 	{"stop", "let an agent finish its work, then stop it and keep it stopped", stopCommand, false},
 	{"units", "render the systemd unit templates (the installer installs them)", units, true},
 	{"update", "update troupe to its latest release", updateCommand, false},
-	{"upgrade", "move an agent onto the newest version of its kit, keeping everything it has", upgradeCommand, false},
+	{"upgrade", "move an agent onto the newest version of its kit, keeping Hermes's state and the workspace", upgradeCommand, false},
 	{"version", "print troupe's version", version, false},
 }, devEntries...))
 
@@ -118,7 +104,6 @@ func Main(args []string, stdout, stderr io.Writer) int {
 
 	global := flag.NewFlagSet("troupe", flag.ContinueOnError)
 	global.SetOutput(io.Discard)
-	kitsFlag := kitsOption(global)
 	if err := global.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(stdout, usage())
@@ -141,7 +126,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "troupe: unknown command %q\n\n%s", rest[0], usage())
 		return 2
 	}
-	return run(env{ctx: ctx, out: stdout, err: stderr, kitsFlag: *kitsFlag}, rest[1:])
+	return run(env{ctx: ctx, out: stdout, err: stderr}, rest[1:])
 }
 
 // subcommand parses a command's flags; it returns ok=false with the exit code to use when
@@ -169,10 +154,25 @@ func subcommand(e env, name, help string, args []string, define func(*flag.FlagS
 		}
 		args = set.Args()
 		if len(args) == 0 {
+			if os.Getenv("TROUPE_MSB_HOME") != "" && changesAgent(name) {
+				fmt.Fprintf(e.err, "troupe %s: unset TROUPE_MSB_HOME; an agent's unit runs its VM from ~/.troupe/msb\n", name)
+				return nil, 2, false
+			}
 			return rest, 0, true
 		}
 		rest, args = append(rest, args[0]), args[1:]
 	}
+}
+
+// changesAgent names the commands that act on an agent. Its unit starts its VM from troupe's own
+// microsandbox home, so with another one set they would act on a VM that is not the agent's, or
+// find none (and a delete would then report one gone that still runs). vm is the unit's own.
+func changesAgent(command string) bool {
+	switch command, _, _ := strings.Cut(command, " "); command {
+	case "create", "start", "stop", "restart", "drain", "reset", "resize", "upgrade", "rebuild", "delete", "secret", "reseed", "chat":
+		return true
+	}
+	return false
 }
 
 // documented refuses a flag the command's help does not describe on a line of its own, so help
@@ -201,7 +201,7 @@ func usageError(e env, help, format string, a ...any) int {
 	return 2
 }
 
-// fail prints an error and returns exit code 1, or 2 for an agent the kits root does not hold.
+// fail prints an error and returns exit code 1, or 2 for an agent troupe does not know.
 func fail(e env, err error) int {
 	fmt.Fprintf(e.err, "troupe: %v\n", err)
 	var unknown registry.UnknownAgentError
@@ -211,8 +211,8 @@ func fail(e env, err error) int {
 	return 1
 }
 
-// sandboxName is the shape Docker Sandbox accepts; it also keeps names out of other paths.
-var sandboxName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+// vmName is the shape of an agent's ID, which names its VM, its unit, its folders and its keys.
+var vmName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 // label is how progress lines name an agent: capitalized.
 func label(name string) string {

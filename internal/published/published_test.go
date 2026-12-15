@@ -6,10 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -83,9 +82,9 @@ func with(files map[string]string, name, text string) map[string]string {
 }
 
 // label is a kit's troupe label: sizes, one setting and one service.
-const label = `{"format":1,"defaults":{"cpus":4,"memory_gib":6,"root_gib":50,"docker_gib":10},` +
+const label = `{"format":2,"defaults":{"cpus":4,"memory_gib":6,"root_gib":50,"docker_gib":10},` +
 	`"settings":[{"env":"TEAM","prompt":"Team","pattern":"[a-z]+"}],` +
-	`"services":[{"name":"venice","prompt":"Venice API key","required":true,"delivery":"native","domains":["api.venice.ai"]}]}`
+	`"services":[{"name":"venice","prompt":"Venice API key","required":true,"env":"VENICE_API_KEY","hosts":["api.venice.ai"]}]}`
 
 // complete is a kit's whole /usr/share/troupe/: what Extract requires, a template and a skill.
 func complete() map[string]string {
@@ -177,7 +176,7 @@ func image() Image {
 	return Image{Reference: reference, Type: "hermes", Version: "1.2.0", Hermes: hermes}
 }
 
-func TestExtractKeepsTheKitsFilesLikeALocalKit(t *testing.T) {
+func TestExtractKeepsTheKitsFiles(t *testing.T) {
 	f := newFake(t)
 	folder, err := f.docker().Extract(context.Background(), f.data, image())
 	if err != nil {
@@ -205,7 +204,7 @@ func TestExtractKeepsTheKitsFilesLikeALocalKit(t *testing.T) {
 		t.Fatalf("services %+v, %v", services, err)
 	}
 	published, err := registry.ReadPublished(folder)
-	if err != nil || published != (registry.Published{Reference: reference, Type: "hermes", Version: "1.2.0", Hermes: hermes, Format: 1}) {
+	if err != nil || published != (registry.Published{Reference: reference, Type: "hermes", Version: "1.2.0", Hermes: hermes, Format: 2}) {
 		t.Fatalf("record %+v, %v", published, err)
 	}
 	if !strings.Contains(f.calls(), "rm 0123456789abcdef0123456789abcdef") {
@@ -243,9 +242,6 @@ func TestExtractRefusesAnUnsafeOrIncompleteKit(t *testing.T) {
 			if _, err := f.docker().Extract(context.Background(), f.data, image()); err == nil {
 				t.Fatal("extracted")
 			}
-			if registry.IsPublished(registry.KitFolder(f.data, reference)) {
-				t.Fatal("a refused kit was kept")
-			}
 			if entries, _ := os.ReadDir(filepath.Join(f.data, "kits")); len(entries) != 0 {
 				t.Fatalf("left behind: %v", entries)
 			}
@@ -256,54 +252,45 @@ func TestExtractRefusesAnUnsafeOrIncompleteKit(t *testing.T) {
 	}
 }
 
-func TestWriteMakesTheAgentsFolder(t *testing.T) {
+func TestWriteMakesTheAgentsFolderAndChangeRewritesItsRecord(t *testing.T) {
 	data := t.TempDir()
-	a := Agent{Name: "jane", Image: image(), Sizes: Defaults{CPUs: 4, MemoryGiB: 6, RootGiB: 50, DockerGiB: 10},
-		Soul: []byte("# Jane\n"), Created: time.Date(2026, 10, 13, 0, 0, 0, 0, time.UTC),
-		Natives: []Native{{Name: "venice", Command: "systemd-creds decrypt /x -", Domains: []string{"api.venice.ai"}}}}
+	a := Agent{Name: "jane", DisplayName: "Jane", Image: image(), Sizes: Defaults{CPUs: 4, MemoryGiB: 6, RootGiB: 50, DockerGiB: 10},
+		Soul: []byte("# Jane\n"), Created: time.Date(2026, 10, 13, 0, 0, 0, 0, time.UTC), Services: []string{"venice"}}
 	folder, err := Write(data, a)
 	if err != nil {
 		t.Fatal(err)
 	}
-	read := func(name string) string {
-		data, err := os.ReadFile(filepath.Join(folder, name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(data)
+	want := registry.Record{Reference: reference, Type: "hermes", Version: "1.2.0", CreatedAt: "2026-10-13T00:00:00Z", DisplayName: "Jane",
+		CPUs: 4, MemoryGiB: 6, RootGiB: 50, DockerGiB: 10, Services: []string{"venice"}}
+	if rec, err := registry.ReadRecord(folder); err != nil || !reflect.DeepEqual(rec, want) {
+		t.Fatalf("record %+v, %v", rec, err)
 	}
-	env := read("sbxenv.yaml")
-	for _, want := range []string{"name: jane\n", "agent: hermes\n", `  - "` + reference + `"` + "\n  - \".\"\n",
-		"  cpus: 4\n  memory: 6g\n", "  venice:\n    apiKey:\n      domains:\n        - api.venice.ai\n",
-		// Five minutes, never on-demand: that ran the TPM for every request (sbx.KeyRefresh).
-		"  venice:\n    command: systemd-creds decrypt /x -\n    refresh: 5m\n"} {
-		if !strings.Contains(env, want) {
-			t.Fatalf("sbxenv.yaml lacks %q:\n%s", want, env)
-		}
+	if soul, _ := os.ReadFile(filepath.Join(folder, "files/home/.hermes/SOUL.md")); string(soul) != "# Jane\n" {
+		t.Fatal("SOUL")
 	}
-	if strings.Contains(env, ":latest") {
-		t.Fatal("the agent follows latest")
-	}
-	if got := read("storage.env"); got != "DOCKER_SANDBOXES_ROOT_SIZE=50g\nDOCKER_SANDBOXES_DOCKER_SIZE=10g\n" {
-		t.Fatalf("storage.env %q", got)
-	}
-	if !strings.Contains(read("jane.yaml"), "kind: mixin") || !strings.Contains(read("jane.yaml"), `requires: ["hermes"]`) {
-		t.Fatal("jane.yaml is not a mixin on hermes")
-	}
-	if read("files/home/.hermes/SOUL.md") != "# Jane\n" || !strings.Contains(read("source.json"), `"version": "1.2.0"`) {
-		t.Fatal("SOUL or source.json")
+	// Only the record, the seeds and the folder itself: nothing of another runtime.
+	if entries, _ := os.ReadDir(folder); len(entries) != 2 {
+		t.Fatalf("folder holds %v", entries)
 	}
 	if _, err := Write(data, a); err == nil {
 		t.Fatal("wrote over an existing agent")
 	}
-	// No Docker disk and no SOUL: neither is written.
-	a.Name, a.Sizes.DockerGiB, a.Soul = "joe", 0, nil
-	folder, err = Write(data, a)
-	if err != nil {
-		t.Fatal(err)
+	// A resize and an upgrade change the record and nothing else; restore puts it back.
+	restore, err := Change(folder, func(r *registry.Record) {
+		r.CPUs, r.Reference, r.Version, r.Services = 2, repository+":9.9.9", "9.9.9", append(r.Services, "github")
+	})
+	changed, _ := registry.ReadRecord(folder)
+	if err != nil || changed.CPUs != 2 || changed.Version != "9.9.9" || changed.MemoryGiB != 6 || len(changed.Services) != 2 {
+		t.Fatalf("changed %+v, %v", changed, err)
 	}
-	if got := read("storage.env"); got != "DOCKER_SANDBOXES_ROOT_SIZE=50g\n" {
-		t.Fatalf("storage.env %q", got)
+	restore()
+	if rec, err := registry.ReadRecord(folder); err != nil || !reflect.DeepEqual(rec, want) {
+		t.Fatalf("restored %+v, %v", rec, err)
+	}
+	// No SOUL: none is written.
+	a.Name, a.Soul = "joe", nil
+	if folder, err = Write(data, a); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(folder, "files/home/.hermes/SOUL.md")); err == nil {
 		t.Fatal("wrote an empty SOUL")
@@ -314,6 +301,10 @@ func TestReadDefaultsRefusesMalformedSizes(t *testing.T) {
 	for name, text := range map[string]string{
 		"no cpus":       `{"memory_gib":6,"root_gib":50,"docker_gib":0}`,
 		"unknown field": `{"cpus":4,"memory_gib":6,"root_gib":50,"docker_gib":0,"gpus":1}`,
+		"past any CPU":  `{"cpus":9223372036854775807,"memory_gib":6,"root_gib":50,"docker_gib":0}`,
+		"past memory":   `{"cpus":4,"memory_gib":65537,"root_gib":50,"docker_gib":0}`,
+		"past a disk":   `{"cpus":4,"memory_gib":6,"root_gib":1048577,"docker_gib":0}`,
+		"past Docker":   `{"cpus":4,"memory_gib":6,"root_gib":50,"docker_gib":1048577}`,
 		"negative":      `{"cpus":4,"memory_gib":6,"root_gib":50,"docker_gib":-1}`,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -358,83 +349,6 @@ func TestReadSettingsRefusesMalformedSettings(t *testing.T) {
 				t.Fatal("read")
 			}
 		})
-	}
-}
-
-func TestResizeRewritesOnlyTheSizes(t *testing.T) {
-	data := t.TempDir()
-	folder, err := Write(data, Agent{Name: "jane", Image: image(), Sizes: Defaults{CPUs: 4, MemoryGiB: 6, RootGiB: 50, DockerGiB: 10},
-		Created: time.Now(), Natives: []Native{{Name: "venice", Command: "c", Domains: []string{"api.venice.ai"}}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	before, _ := os.ReadFile(filepath.Join(folder, "sbxenv.yaml"))
-	restore, err := Resize(folder, 2, 8, 60, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	after, _ := os.ReadFile(filepath.Join(folder, "sbxenv.yaml"))
-	want := strings.Replace(strings.Replace(string(before), "  cpus: 4\n", "  cpus: 2\n", 1), "  memory: 6g\n", "  memory: 8g\n", 1)
-	if string(after) != want {
-		t.Fatalf("sbxenv.yaml:\n%s", after)
-	}
-	if storage, _ := os.ReadFile(filepath.Join(folder, "storage.env")); string(storage) != "DOCKER_SANDBOXES_ROOT_SIZE=60g\nDOCKER_SANDBOXES_DOCKER_SIZE=30g\n" {
-		t.Fatalf("storage.env %q", storage)
-	}
-	// A file not as Write wrote it is refused, and nothing changes.
-	os.WriteFile(filepath.Join(folder, "storage.env"), []byte("DOCKER_SANDBOXES_ROOT_SIZE=60g\nDOCKER_SANDBOXES_ROOT_SIZE=70g\n"), 0o600)
-	if _, err := Resize(folder, 3, 9, 80, 10); err == nil {
-		t.Fatal("rewrote an unexpected file")
-	}
-	if again, _ := os.ReadFile(filepath.Join(folder, "sbxenv.yaml")); string(again) != want {
-		t.Fatal("changed sbxenv.yaml after a refusal")
-	}
-	// restore puts back both files as they were before the resize.
-	restore()
-	if back, _ := os.ReadFile(filepath.Join(folder, "sbxenv.yaml")); string(back) != string(before) {
-		t.Fatalf("sbxenv.yaml not restored:\n%s", back)
-	}
-	if storage, _ := os.ReadFile(filepath.Join(folder, "storage.env")); string(storage) != "DOCKER_SANDBOXES_ROOT_SIZE=50g\nDOCKER_SANDBOXES_DOCKER_SIZE=10g\n" {
-		t.Fatalf("storage.env not restored: %q", storage)
-	}
-}
-
-func TestRepinRewritesOnlyThePin(t *testing.T) {
-	data := t.TempDir()
-	old := image()
-	folder, err := Write(data, Agent{Name: "jane", DisplayName: "Jane", Image: old, Sizes: Defaults{CPUs: 4, MemoryGiB: 6, RootGiB: 50, DockerGiB: 10},
-		Created: time.Now(), Services: []string{"slack-bot"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	env, _ := os.ReadFile(filepath.Join(folder, "sbxenv.yaml"))
-	source, _ := os.ReadFile(filepath.Join(folder, "source.json"))
-	next := Image{Type: old.Type, Version: "9.9.9", Hermes: old.Hermes, Reference: strings.TrimSuffix(old.Reference, old.Version) + "9.9.9"}
-	restore, err := Repin(folder, old.Reference, next)
-	if err != nil {
-		t.Fatal(err)
-	}
-	after, _ := os.ReadFile(filepath.Join(folder, "sbxenv.yaml"))
-	if string(after) != strings.Replace(string(env), strconv.Quote(old.Reference), strconv.Quote(next.Reference), 1) {
-		t.Fatalf("sbxenv.yaml:\n%s", after)
-	}
-	var fields map[string]any
-	data2, _ := os.ReadFile(filepath.Join(folder, "source.json"))
-	json.Unmarshal(data2, &fields)
-	if fields["reference"] != next.Reference || fields["version"] != "9.9.9" || fields["display_name"] != "Jane" ||
-		fmt.Sprint(fields["services"]) != "[slack-bot]" {
-		t.Fatalf("source.json %v", fields)
-	}
-	// A pin not as recorded is refused, and nothing changes.
-	if _, err := Repin(folder, old.Reference, next); err == nil {
-		t.Fatal("repinned from a reference the folder no longer names")
-	}
-	restore()
-	if back, _ := os.ReadFile(filepath.Join(folder, "sbxenv.yaml")); string(back) != string(env) {
-		t.Fatalf("sbxenv.yaml not restored:\n%s", back)
-	}
-	if back, _ := os.ReadFile(filepath.Join(folder, "source.json")); string(back) != string(source) {
-		t.Fatalf("source.json not restored:\n%s", back)
 	}
 }
 
@@ -483,7 +397,7 @@ func TestExtractIgnoresTheImagesCopiesOfTheLabelsFiles(t *testing.T) {
 	f := newFake(t)
 	files := complete()
 	files["troupe/defaults.json"] = `{"cpus":64,"memory_gib":64,"root_gib":64,"docker_gib":64}`
-	files["troupe/services.json"] = `{"services":[{"name":"other","prompt":"O","delivery":"native","domains":["evil.example"]}]}`
+	files["troupe/services.json"] = `{"services":[{"name":"other","prompt":"O","env":"OTHER_KEY","hosts":["evil.example"]}]}`
 	files["troupe/settings.json"] = `not json`
 	f.archive(files)
 	folder, err := f.docker().Extract(context.Background(), f.data, image())
@@ -501,20 +415,23 @@ func TestExtractIgnoresTheImagesCopiesOfTheLabelsFiles(t *testing.T) {
 // A kit troupe cannot read stops before any of its files is copied out, with what to do.
 func TestExtractRefusesAKitByItsLabel(t *testing.T) {
 	sizes := `"defaults":{"cpus":4,"memory_gib":6,"root_gib":50,"docker_gib":10}`
-	venice := `{"name":"venice","prompt":"V","delivery":"native","domains":["api.venice.ai"]}`
+	venice := `{"name":"venice","prompt":"V","env":"VENICE_API_KEY","hosts":["api.venice.ai"]}`
 	for name, c := range map[string]struct{ label, want string }{
 		"no label":                         {"\n", "too old for this troupe"},
-		"a newer format":                   {`{"format":2,"anything":{"at":"all"}}`, "troupe update"},
-		"a newer format with other shapes": {`{"format":2,"defaults":"none","services":{"venice":true}}`, "troupe update"},
-		"another shape in this format":     {`{"format":1,` + sizes + `,"services":{"venice":true}}`, "another type"},
+		"a newer format":                   {`{"format":3,"anything":{"at":"all"}}`, "troupe update"},
+		"a newer format with other shapes": {`{"format":3,"defaults":"none","services":{"venice":true}}`, "troupe update"},
+		"another shape in this format":     {`{"format":2,` + sizes + `,"services":{"venice":true}}`, "another type"},
 		"a label padded past the cap":      {label + strings.Repeat(" ", labelLimit) + "x", "larger than"},
 		"no format":                        {`{` + sizes + `,"services":[` + venice + `]}`, "no format"},
-		"not JSON":                         {`{"format":1`, "not a JSON document"},
-		"no services":                      {`{"format":1,` + sizes + `}`, "no services"},
-		"malformed sizes":                  {`{"format":1,"defaults":{"cpus":0},"services":[` + venice + `]}`, "malformed defaults"},
-		"a bad service":                    {`{"format":1,` + sizes + `,"services":[{"name":"x","prompt":"X","delivery":"other"}]}`, `service "x" is malformed`},
-		"a bad setting":                    {`{"format":1,` + sizes + `,"settings":[{"env":"SLACK_X","prompt":"X","pattern":"x"}],"services":[` + venice + `]}`, `setting "SLACK_X"`},
-		"too large":                        {`{"format":1,"pad":"` + strings.Repeat("x", labelLimit) + `"}`, "larger than"},
+		"not JSON":                         {`{"format":2`, "not a JSON document"},
+		"no services":                      {`{"format":2,` + sizes + `}`, "no services"},
+		"malformed sizes":                  {`{"format":2,"defaults":{"cpus":0},"services":[` + venice + `]}`, "malformed defaults"},
+		"a bad service":                    {`{"format":2,` + sizes + `,"services":[{"name":"x","prompt":"X","env":"x","hosts":["x.example"]}]}`, `service "x" is malformed`},
+		"sizes past any machine":           {`{"format":2,"defaults":{"cpus":4,"memory_gib":9223372036854775807,"root_gib":50,"docker_gib":10},"services":[` + venice + `]}`, "malformed defaults"},
+		"a key in msb's own variable":      {`{"format":2,` + sizes + `,"services":[{"name":"x","prompt":"X","env":"TMPDIR","hosts":["x.example"]}]}`, `service "x" uses TMPDIR`},
+		"a bad setting":                    {`{"format":2,` + sizes + `,"settings":[{"env":"SLACK_X","prompt":"X","pattern":"x"}],"services":[` + venice + `]}`, `setting "SLACK_X"`},
+		"too large":                        {`{"format":2,"pad":"` + strings.Repeat("x", labelLimit) + `"}`, "larger than"},
+		"a kit for Docker Sandbox":         {`{"format":1,` + sizes + `,"services":[{"name":"venice","prompt":"V","delivery":"native","domains":["api.venice.ai"]}]}`, "a kit for Docker Sandbox (label format 1)"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFake(t)
@@ -535,7 +452,7 @@ func TestExtractRefusesAKitByItsLabel(t *testing.T) {
 
 // A field this troupe does not know is skipped: a kit may add one without a new format.
 func TestALabelMayCarryFieldsThisTroupeDoesNotKnow(t *testing.T) {
-	k, err := DecodeLabel(strings.Replace(label, `"format":1,`, `"format":1,"later":{"x":1},`, 1))
+	k, err := DecodeLabel(strings.Replace(label, `"format":2,`, `"format":2,"later":{"x":1},`, 1))
 	if err != nil || k.Defaults.CPUs != 4 || len(k.Services) != 1 {
 		t.Fatalf("%+v, %v", k, err)
 	}
@@ -563,7 +480,7 @@ func TestReadSourceChecksAKitBeforeItIsPublished(t *testing.T) {
 		dir := t.TempDir()
 		base := map[string]string{
 			"troupe/defaults.json": `{"cpus":4,"memory_gib":6,"root_gib":50,"docker_gib":10}`,
-			"troupe/services.json": `{"services":[{"name":"venice","prompt":"V","required":true,"delivery":"native","domains":["api.venice.ai"]}]}`,
+			"troupe/services.json": `{"services":[{"name":"venice","prompt":"V","required":true,"env":"VENICE_API_KEY","hosts":["api.venice.ai"]}]}`,
 		}
 		for name, text := range files {
 			base[name] = text
@@ -577,7 +494,7 @@ func TestReadSourceChecksAKitBeforeItIsPublished(t *testing.T) {
 		}
 		return dir
 	}
-	slack := `{"services":[{"name":"slack-bot","prompt":"B","required":true,"slack":true,"delivery":"placeholder","env":"SLACK_BOT_TOKEN","hosts":["slack.com"],"placeholder":"p-{agent}"}]}`
+	slack := `{"services":[{"name":"slack-bot","prompt":"B","required":true,"slack":true,"env":"SLACK_BOT_TOKEN","hosts":["slack.com"]}]}`
 	k, err := ReadSource(kit(t, nil))
 	if err != nil || k.Format != Format || k.Defaults.CPUs != 4 || len(k.Services) != 1 || len(k.Settings) != 0 {
 		t.Fatalf("%+v, %v", k, err)
@@ -589,8 +506,10 @@ func TestReadSourceChecksAKitBeforeItIsPublished(t *testing.T) {
 		files map[string]string
 		want  string
 	}{
-		"a misspelled field": {map[string]string{"troupe/services.json": `{"services":[{"name":"venice","prompt":"V","requierd":true,"delivery":"native","domains":["api.venice.ai"]}]}`}, "requierd"},
-		"no sizes":           {map[string]string{"troupe/defaults.json": ""}, "defaults.json"},
+		"a misspelled field": {map[string]string{"troupe/services.json": `{"services":[{"name":"venice","prompt":"V","requierd":true,"env":"VENICE_API_KEY","hosts":["api.venice.ai"]}]}`}, "requierd"},
+		"a setting a service's variable holds": {map[string]string{
+			"troupe/settings.json": `{"settings":[{"env":"VENICE_API_KEY","prompt":"T","pattern":"x"}]}`}, "already sets VENICE_API_KEY"},
+		"no sizes": {map[string]string{"troupe/defaults.json": ""}, "defaults.json"},
 		"a setting the template sets": {map[string]string{"templates/env": "TEAM=x\n",
 			"troupe/settings.json": `{"settings":[{"env":"TEAM","prompt":"T","pattern":"x"}]}`}, "already sets TEAM"},
 		"Slack without the manifest": {map[string]string{"troupe/services.json": slack, "templates/env": "A=1\n"}, "slack-app-manifest.json"},
@@ -635,19 +554,16 @@ func TestLoggedInAsksDocker(t *testing.T) {
 	}
 }
 
-// A kit folder an earlier troupe kept, from a kit that had no label, still serves the agents on
-// it, but is never what a new create or an upgrade starts from: that kit is too old.
-func TestExtractRefusesAFolderKeptBeforeTheLabel(t *testing.T) {
+// A kit folder an earlier troupe kept from a Docker Sandbox kit is never what a create or an
+// upgrade starts from.
+func TestExtractRefusesAFolderKeptInAnOlderFormat(t *testing.T) {
 	f := newFake(t)
 	folder := registry.KitFolder(f.data, reference)
 	os.MkdirAll(folder, 0o755)
 	os.WriteFile(filepath.Join(folder, registry.PublishedFile),
-		[]byte(`{"reference":"`+reference+`","type":"hermes","version":"1.2.0","hermes":"`+hermes+`"}`), 0o644)
-	if kept, err := registry.ReadPublished(folder); err != nil || kept.Format != 0 {
-		t.Fatalf("an earlier troupe's record must still read: %+v, %v", kept, err)
-	}
+		[]byte(`{"reference":"`+reference+`","type":"hermes","version":"1.2.0","hermes":"`+hermes+`","format":1}`), 0o644)
 	_, err := f.docker().Extract(context.Background(), f.data, image())
-	if err == nil || !strings.Contains(err.Error(), "too old for this troupe") || f.calls() != "" {
+	if err == nil || !strings.Contains(err.Error(), "a kit for Docker Sandbox") || f.calls() != "" {
 		t.Fatalf("%v, calls %q", err, f.calls())
 	}
 }

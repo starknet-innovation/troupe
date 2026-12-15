@@ -13,41 +13,32 @@ import (
 )
 
 // restartHost adds a gateway stand-in to an updateHost: a sleep process the real guest job
-// signals, a systemctl that counts unit restarts, and a state.db with a session whose skill
-// index the confirmation reads.
+// signals, the gateway's service in the VM as its systemd shows it, and a state.db with a
+// session whose skill index the confirmation reads.
 type restartHost struct {
 	*updateHost
 	stubs string
+	// onRestart runs when the stand-in gateway's service has started its new process.
+	onRestart func()
 }
-
-const fakeRestartSystemctl = `#!/bin/sh
-d=$(dirname "$0")/..
-case "$1" in
-  is-active) echo active ;;
-  list-units) ;;
-  show)
-    case "$*" in
-      *NRestarts*) cat "$d/restarts" ;;
-      *MainPID*--value*) cat "$d/mainpid" ;;
-      *) echo "Id=sbx-daemon.service"; echo "MainPID=42"; echo "ActiveState=active" ;;
-    esac ;;
-esac
-`
 
 func newRestartHost(t *testing.T) *restartHost {
 	t.Helper()
 	h := &restartHost{updateHost: newUpdateHost(t), stubs: os.Getenv("TROUPE_TEST_STUBS")}
-	h.writeAt(filepath.Join(h.dir, "sysbin/systemctl"), fakeRestartSystemctl)
-	os.Chmod(filepath.Join(h.dir, "sysbin/systemctl"), 0o755)
-	t.Setenv("PATH", filepath.Join(h.dir, "sysbin")+":"+os.Getenv("PATH"))
-	h.writeAt(filepath.Join(h.dir, "restarts"), "0\n")
-	h.writeAt(filepath.Join(h.dir, "mainpid"), "100\n")
+	h.service(100, 0)
 	h.writeAt(filepath.Join(h.stubs, "runtime.json"), `{"gateway_state": "running", "platforms": {"slack": {"state": "connected"}}}`)
 	h.agent.Paths.Pairs = filepath.Join(h.dir, "pairs")
 	h.agent.Timing.Restart = RestartTiming{Wait: 5 * time.Second, Outstanding: 200 * time.Millisecond,
 		Poll: 20 * time.Millisecond, Settle: 20 * time.Millisecond, Index: 2 * time.Second, IndexPoll: 20 * time.Millisecond}
 	h.session("- review: Review PRs.")
 	return h
+}
+
+// service sets what the VM's systemd says of the gateway's service: active, with this main
+// process and this many restarts.
+func (h *restartHost) service(pid, restarts int) {
+	h.write("gw.new", fmt.Sprintf("ActiveState=active\nMainPID=%d\nNRestarts=%d\nExecMainStartTimestampMonotonic=%d\n", pid, restarts, pid))
+	os.Rename(h.path("gw.new"), h.path("gw"))
 }
 
 // gateway starts a stand-in gateway; when the guest job's SIGUSR1 ends it, systemd's restart
@@ -75,8 +66,10 @@ func (h *restartHost) gateway(restartOnSignal bool) {
 		replacement = exec.Command("sleep", "300")
 		replacement.Start()
 		h.writeAt(filepath.Join(h.stubs, "pid"), fmt.Sprint(replacement.Process.Pid))
-		h.writeAt(filepath.Join(h.dir, "mainpid"), "101\n")
-		h.writeAt(filepath.Join(h.dir, "restarts"), "1\n")
+		h.service(101, 1)
+		if h.onRestart != nil {
+			h.onRestart()
+		}
 	}()
 	h.t.Cleanup(func() {
 		close(stopped)
@@ -144,8 +137,7 @@ func TestPendingRestartIsConfirmedByTheNextCommand(t *testing.T) {
 	}
 	// The restart completes, here through a stop and start that reset systemd's restart count:
 	// a new gateway process is the evidence, and the next command confirms it first.
-	h.writeAt(filepath.Join(h.dir, "restarts"), "0\n")
-	h.writeAt(filepath.Join(h.dir, "mainpid"), "101\n")
+	h.service(101, 0)
 	h.writeAt(filepath.Join(h.stubs, "pid"), fmt.Sprint(os.Getpid())) // a new, running gateway
 	h.out.Reset()
 	if err := h.agent.confirmOutstanding(context.Background()); err != nil || !strings.Contains(h.out.String(), "outstanding: ok") {
@@ -168,7 +160,6 @@ func TestCutOffWorkIsReportedAsInterrupted(t *testing.T) {
 	// Reported once: the next command does not block on it.
 	h.writeAt(filepath.Join(h.stubs, "executions.json"), `[]`)
 	h.gateway(true)
-	h.writeAt(filepath.Join(h.dir, "restarts"), "1\n")
 	if err := h.agent.confirmOutstanding(context.Background()); err != nil {
 		t.Fatalf("an interrupted earlier restart blocked: %v", err)
 	}
@@ -202,9 +193,9 @@ func TestEarlierOperatorReceiptIsConfirmed(t *testing.T) {
   "files": {}, "removals": [], "added_skills": [], "removed_skills": [], "notes": [], "running": [], "harvest": {}}`)
 	h.writeAt(filepath.Join(receipt, "restart.env"), "restarts=0\nold_pid=100\nstart_epoch=1759320000\n")
 	h.writeAt(filepath.Join(receipt, "summary.txt"), "status=signalled\nstage=signalled\nexit_status=0\n")
-	h.writeAt(filepath.Join(receipt, "others-before.txt"), "Id=sbx-daemon.service\nMainPID=42\nActiveState=active\n")
+	h.writeAt(filepath.Join(receipt, "others-before.txt"), "Id=other.service\nMainPID=42\nActiveState=active\n")
 	h.writeAt(filepath.Join(receipt, "running.json"), "[]")
-	h.writeAt(filepath.Join(h.dir, "restarts"), "1\n")
+	h.service(101, 1)
 	h.writeAt(filepath.Join(h.stubs, "pid"), fmt.Sprint(os.Getpid()))
 	if err := h.agent.confirmOutstanding(context.Background()); err != nil {
 		t.Fatalf("%v\n%s%s", err, h.out.String(), h.err.String())
@@ -228,7 +219,8 @@ func TestPlainRestartNeedsNoNewSession(t *testing.T) {
 func TestRefusedSignalLeavesNothingOutstanding(t *testing.T) {
 	h := newRestartHost(t)
 	h.gateway(true)
-	t.Setenv("TROUPE_TEST_REFUSE_SIGNAL", "1")
+	h.write("answer-update-signal", `{"status": "failed", "class": "gateway_pid_changed"}`+"\n")
+	h.write("exit-update-signal", "1")
 	if err := h.agent.Restart(context.Background()); !strings.HasPrefix(failureClass(err), "signal_refused") {
 		t.Fatalf("err %v", err)
 	}
@@ -240,7 +232,7 @@ func TestRefusedSignalLeavesNothingOutstanding(t *testing.T) {
 	}
 }
 
-// A restart confirmed late does not fail because the agent or another holder changed since.
+// A restart confirmed late does not fail because a VM restarted since.
 func TestLateConfirmationIgnoresLaterChanges(t *testing.T) {
 	h := newRestartHost(t)
 	h.gateway(false)
@@ -248,49 +240,46 @@ func TestLateConfirmationIgnoresLaterChanges(t *testing.T) {
 	if err := h.agent.Restart(context.Background()); !errors.Is(err, ErrPending) {
 		t.Fatalf("err %v", err)
 	}
-	// Hours later: the restart happened, and sandboxd's identity changed meanwhile.
+	// Hours later: the restart happened, and the VM's own process changed meanwhile.
 	h.writeAt(filepath.Join(h.stubs, "pid"), fmt.Sprint(os.Getpid()))
-	h.writeAt(filepath.Join(h.dir, "sysbin/systemctl"), strings.Replace(fakeRestartSystemctl, "MainPID=42", "MainPID=43", 1))
+	h.service(101, 0)
+	h.write("vm-units", "Id=hermes-vm@ada.service\nMainPID=43\nActiveState=active\n")
 	if err := h.agent.confirmOutstanding(context.Background()); err != nil {
 		t.Fatalf("late confirmation failed on a later change: %v", err)
 	}
 }
 
-// A holder from any agent tool counts when its ExecCondition ends in `check NAME`.
-func TestGuardedHolderFollowsTheCheckNameConvention(t *testing.T) {
-	for _, c := range []struct {
-		unit, condition string
-		want            bool
-	}{
-		{"keep-alive@bea.service", "{ path=/r/bin/sandbox-pair-guard.sh ; argv[]=/r/bin/sandbox-pair-guard.sh check bea ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }", true},
-		{"hermes-gateway@cyd.service", "{ path=/h/.local/bin/troupe ; argv[]=/h/.local/bin/troupe guard check cyd ; ignore_errors=no ; status=0/0 }", true},
-		{"lookalike@eve.service", "{ path=/x ; argv[]=/x check mallory ; ignore_errors=no }", false},
-		{"plain.service", "{ path=/x ; argv[]=/x check plain ; ignore_errors=no }", false},
-		{"getty@tty1.service", "", false},
-		{"other@bob.service", "{ path=/x ; argv[]=/x check bob --strict ; ignore_errors=no }", false},
-	} {
-		if got := guardedHolder(c.unit, c.condition); got != c.want {
-			t.Errorf("guardedHolder(%s) = %v", c.unit, got)
-		}
+// A graceful restart replaces the gateway's process only: a VM whose own process changed with
+// it, this agent's included, fails the restart.
+func TestAVMThatRestartedFailsTheRestart(t *testing.T) {
+	h := newRestartHost(t)
+	h.onRestart = func() { h.write("vm-units", "Id=hermes-vm@ada.service\nMainPID=43\nActiveState=active\n") }
+	h.gateway(true)
+	if err := h.agent.Restart(context.Background()); failureClass(err) != "a_vm_restarted" {
+		t.Fatalf("err %v\n%s%s", err, h.out.String(), h.err.String())
+	}
+	if summary := readSummaryFile(receipts(t)[0]); summary["status"] != "failed" {
+		t.Fatalf("summary %v", summary)
 	}
 }
 
-// The snapshot covers sandboxd and every other guarded holder, never the agent's own gateway.
-func TestOthersSnapshotSkipsTheAgentsOwnGateway(t *testing.T) {
-	bin := t.TempDir()
-	os.WriteFile(filepath.Join(bin, "systemctl"), []byte(`#!/bin/sh
-case "$1" in
-  list-units) printf '%s loaded active running x\n' keep-alive@bea.service hermes-gateway@ada.service getty@tty1.service ;;
-  show)
-    case "$*" in
-      *ExecCondition*) printf 'Id=keep-alive@bea.service\nExecCondition={ path=/r/g ; argv[]=/r/g check bea ; ignore_errors=no }\n\nId=hermes-gateway@ada.service\nExecCondition={ path=/t ; argv[]=/t guard check ada ; ignore_errors=no }\n\nId=getty@tty1.service\nExecCondition=\n' ;;
-      *) shift; for u in "$@"; do case "$u" in -p|Id|MainPID|ActiveState) ;; *) echo "Id=$u";; esac; done ;;
-    esac ;;
-esac
-`), 0o755)
-	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-	got := othersSnapshot("hermes-gateway@ada.service")
-	if got != "Id=sbx-daemon.service\nId=keep-alive@bea.service\n" {
-		t.Fatalf("snapshot %q", got)
+// A restart needs a running gateway, by its service in the VM: a stopped agent is refused, and
+// its VM is never booted to ask.
+func TestRestartRefusesAnAgentWhoseGatewayIsNotRunning(t *testing.T) {
+	for name, prepare := range map[string]func(h *restartHost){
+		"stopped VM":      func(h *restartHost) { h.stopped() },
+		"stopped service": func(h *restartHost) { h.write("gw", "ActiveState=inactive\nMainPID=0\n") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newRestartHost(t)
+			prepare(h)
+			err := h.agent.Restart(context.Background())
+			if failureClass(err) != "the gateway is not running; start it with: troupe start ada" || strings.Contains(h.calls(), "BOOTED") {
+				t.Fatalf("err %v\n%s", err, h.calls())
+			}
+			if len(receipts(t)) != 0 {
+				t.Fatal("a refused restart left a receipt")
+			}
+		})
 	}
 }

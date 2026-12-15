@@ -1,16 +1,15 @@
 # troupe
 
-Manage a troupe of Hermes agents, each in its own Docker Sandbox.
+Manage a troupe of Hermes agents, each in its own microVM, run by
+[microsandbox](https://github.com/superradcompany/microsandbox) (`msb`).
 
-**In development.** Commands land one milestone at a time; today troupe offers `chat`,
-`config`, `create`, `delete`, `doctor`, `guard`, `reset`, `resize`, `restart`, `secret`,
-`start`, `stop` and `version`. Run `troupe --help` for the current list. Building troupe itself
-and maintaining agent kits: [docs/development.md](docs/development.md).
+**In development.** Run `troupe --help` for the commands. Building troupe itself and
+maintaining agent kits: [docs/development.md](docs/development.md).
 
 ## Install
 
-On Linux (x86_64, with KVM), with Docker and Docker Sandboxes (`docker-sbx`) installed and sbx
-signed in to Docker (`sbx login`), one command installs the latest release:
+On Linux (x86_64, with KVM), with Docker and `msb` installed (on `PATH` or in `~/.local/bin`),
+one command installs the latest release:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/starknet-innovation/troupe/main/install.sh | sh
@@ -23,21 +22,16 @@ TROUPE_BINARY=/path/to/troupe sh install.sh
 ```
 
 Run it as the user who will own the agents, not root. The installer puts troupe in
-`~/.local/bin`, runs `troupe doctor`, and installs troupe's two systemd units
-(`sbx-daemon.service`, which runs the sandbox daemon, and `hermes-gateway@.service`, each agent's
-gateway), asking for sudo only when they are missing or changed, or the daemon is not running
-under its unit. It refuses while a sandbox daemon runs outside that unit (stop it with `sbx daemon
-stop` first), and leaves the units out until sbx is installed and signed in to Docker (`sbx login`;
-run it again then): signed out, sbx refuses every sandbox command, so the daemon could not start. Once the daemon
-runs, it sets the machine's sandbox network policy to `balanced` when none is set (sbx creates no sandbox
-without one); a policy already set is never replaced. A machine that
-fails the doctor, or any failure or interruption, leaves the troupe binary that was there before;
-units already written stay, and a later run finishes them. A downloaded release is checked against the release's `SHA256SUMS`, which
+`~/.local/bin`, runs `troupe doctor`, and installs troupe's one systemd unit,
+`hermes-vm@.service` (each agent's VM), asking for sudo only when it is missing or changed. It
+also removes the unit of earlier versions, `hermes-gateway@.service`, and no other. A machine
+that fails the doctor, or any failure or interruption, leaves the troupe binary that was there
+before. A downloaded release is checked against the release's `SHA256SUMS`, which
 catches a corrupted download; it comes from the same place as the binary.
 
 To update troupe later, run `troupe update`: it runs the latest release's own installer, as above, and
 does nothing when troupe is already the latest. It asks for sudo first. Running agents keep
-running; a changed gateway unit applies from each agent's next restart. `troupe doctor` says
+running; a changed unit applies from each agent's next start. `troupe doctor` says
 when a newer release is out. `troupe update` replaces the installed troupe (`~/.local/bin/troupe`),
 so it refuses when run from anywhere else.
 
@@ -52,10 +46,9 @@ stops it):
 | Keys | how keys will be kept, strongest available ([key protection](#key-protection)) | noted below a TPM; `create` asks |
 | Software | systemd (one older than 259, the version troupe is tested on, is noted) | asks for your action |
 | Software | Docker with buildx | asks for your action |
-| Software | sbx 0.48 or newer | asks for your action |
-| Software | sbx signed in to Docker (read from sbx's sign-in store, without running sbx) | asks for your action (`sbx login`) |
+| Software | `msb`, with its version. Whether it inspects TLS only for the hosts a key is for cannot be told without a VM: `create` checks it in the new VM | asks for your action |
 | Software | sudo | asks for your action |
-| Software | troupe's systemd units installed and current, running the sandbox daemon | asks for your action (run the installer again) |
+| Software | troupe's systemd unit installed and current | asks for your action (run the installer again); an earlier version's unit still there is noted |
 | Software | troupe itself, against its latest release (a build from a checkout is not checked) | noted when a newer one is out (`troupe update`) |
 
 ## Creating an agent from a published kit
@@ -66,22 +59,24 @@ troupe create hermes --name jane
 
 creates a new agent from the latest published kit of an agent type, with no kits checkout.
 troupe knows no type itself: TYPE is the name of any kit the registry holds (`hermes`, `coder` and `bouncer` in the default one), so a newly published kit is a new type with no troupe release. `troupe create TYPE --help` shows that type's sizes and what it asks for, read from the registry without pulling the kit. Room for the agent is checked here, against its kit's sizes, before any key is asked.
-First it makes sure sbx accepts kits from `REGISTRY/` (a fresh sbx allows only `docker.io/`): it adds
-that prefix to sbx's `kit.allowedSources`, keeping every entry there, which admits no other kits on
-the same host. troupe pulls `REGISTRY/TYPE:latest` (the `registry` machine setting) and pins the version it
-names: the agent is composed from `REGISTRY/TYPE:VERSION`, whose tag never moves, never from
+troupe pulls `REGISTRY/TYPE:latest` (the `registry` machine setting) and pins the version it
+names: the agent is built from `REGISTRY/TYPE:VERSION`, whose tag never moves, never from
 `latest`, so a later version changes it only when you run `troupe upgrade`. It reads the kit's label
 ([the kit's label](#the-kits-label): the services the type needs, its settings and its default
 sizes) from the image it pinned, and keeps that with the kit's `/usr/share/troupe/` files (its
 default SOUL, its tools and a copy of its seeds) in troupe's data folder,
 asks for each service's key in the kit's order, after the kit's line on what the key is and
 where to get it (hidden; Enter skips an optional one), and stores
-it as strongly as the machine allows ([key protection](#key-protection)), writes the agent's environment to `~/.local/share/troupe/agents/NAME/`
-(`sbxenv.yaml`, its mixin, `storage.env`, `source.json`), then runs the same create as below.
+it as strongly as the machine allows ([key protection](#key-protection)), and writes the agent's
+record and seeds to `~/.local/share/troupe/agents/NAME/` (`agent.json`). Then it builds the
+VM's image with Docker (the pinned kit with the agent's seeds laid over the kit's), hands it to
+`msb`, removes Docker's image of it (Docker's build cache keeps its layers, the seeds' included,
+until you prune it), creates the VM with each key declared for its hosts, lets the
+host unit start it, sets up Slack and the kit inside, and starts the gateway.
 `--cpu`, `--memory`, `--storage` (the root disk) and `--docker` (the Docker disk, for images and
 build cache) change the kit's default sizes. Each takes a number or `max`: all this machine can
-give, after the reserves the budget keeps (2 GiB of memory and the sandbox daemon's for the host,
-1.25 GiB for the VM's own overhead, 10% of the disk free) and every other running sandbox. On a
+give, after the reserves the budget keeps (2 GiB of memory for the host,
+1.25 GiB for the VM's own overhead, 10% of the disk free) and every other running VM of troupe's. On a
 host for one agent, `--cpu max --memory max --storage max --docker max` gives it everything; with
 both disks at `max`, the free disk is split in the kit's ratio of root to Docker disk. A `max` that
 leaves a disk under 10 GiB, or less than 1 CPU or 1 GiB, is refused. `--soul FILE` replaces its
@@ -91,7 +86,7 @@ reply shown. A failure names the likely cause (the key, the network, the provide
 stays created.
 
 **Names.** `--name` is the name people read, kept as typed ("Mr. Doyle"): troupe uses it in the
-agent's SOUL, its Slack app and its progress lines, and records it in `source.json`. Every
+agent's SOUL, its Slack app and its progress lines, and records it in `agent.json`. Every
 command takes the ID troupe derives from it: lowercase ASCII letters and digits, accents folded,
 every other run of characters one hyphen ("Mr. Doyle" is `mr-doyle`). A name holds at most 35
 characters, Slack's limit for an app.
@@ -106,25 +101,27 @@ Slack: they admit other people (who may give it work, not change its configurati
 at channels, and hand it over to a new manager by telling it so, with no command on this
 machine. troupe checks only the shape of these live settings: a manager on an allowlist of
 member IDs, and a home that is never a boundary channel. A `reset` starts the agent from what
-`create` was given, so the manager then tells it again; `resize` keeps them. The agent keeps its own `slack.env`
+`create` was given, so the manager then tells it again; `upgrade` keeps them. The Slack tokens
+are keys like any other: the gateway reads `SLACK_APP_TOKEN` and `SLACK_BOT_TOKEN` from its
+environment, where each holds a placeholder, and nothing of them is written to the agent's
+`.env`. The host makes no call to Slack: the checks of the app, the workspace and the boundary
+run as a job in the VM, with those placeholders. The agent keeps its own `slack.env`
 in its folder, holding the workspace its bot token belongs to, learned and pinned at its first
 Slack setup. A `create` or `reset` also checks this machine's boundary channels, if set (`troupe config
 set slack-boundary-public C…` and `slack-boundary-private`), which the agent must be unable to
-read or post in; unset, no boundary is checked. A `resize` keeps the Slack app and tokens, so it
-checks only the new VM's side and does not probe them again: run `troupe reset` to apply a boundary
-set later. A kit's `env` file (`coder`'s) starts the agent's
+read or post in; unset, no boundary is checked. A kit's `env` file starts the agent's
 `.env`.
 
 **Kit settings.** A kit may also declare settings in its label: values that are not keys,
 which `create` asks for before the keys, shown as typed, each after the kit's line on what it is.
 Every one is optional (Enter leaves it empty), and an answer must have the form the kit declares.
 Each answer becomes one line of the agent's `.env`, after the Slack lines. Like the Slack
-settings, a `reset` starts the agent from what `create` was given, `resize` and `upgrade` keep
+settings, a `reset` starts the agent from what `create` was given, `upgrade` keeps
 what the agent holds then, and a setting a newer kit version adds is never asked by `upgrade`:
 the kit decides what an agent without it does.
 
-**Optional keys.** Only the placeholder services an agent was given keys for are recorded (in
-`source.json`) and wired; `troupe secret set ID SERVICE` records one the kit declares later.
+**Optional keys.** Only the services an agent was given keys for are recorded (in
+`agent.json`) and declared to its VM; `troupe secret set ID SERVICE` adds one the kit declares, later.
 
 **`--avatar PATH|URL`** gives the agent a profile picture: a file, or an `https` address fetched
 once (no plain http, even by redirect), a PNG or JPEG of at most 5 MiB, checked by its first
@@ -138,37 +135,38 @@ Day to day:
 | Command | What it does |
 |---|---|
 | `troupe chat NAME` | Talks to a running agent from this terminal: Hermes's own chat in its VM. It works with or without Slack. |
-| `troupe reset NAME [--check]` | Factory reset after you confirm: the agent starts fresh from the kit version it is pinned to (the one it was created from, or upgraded to), keeping itself and its keys. `--check` only proves a reset would pass its preflight. The old VM's image is removed once the new VM runs. |
-| `troupe delete NAME` | Removes the agent after you type its name as shown ("Mr. Doyle", not `mr-doyle`): its VM and the VM's image, its keys, receipts, recovery backups, logs and the folder troupe wrote for it. The name is then free. It reminds you to revoke its keys at their providers and delete its Slack app. A sandbox troupe has no record of (a Lab, another tool's) is refused. |
-| `troupe upgrade NAME` | Moves an agent created from a published kit onto the newest version of its kit (same MAJOR), keeping everything it has, then makes its seeded skills and scripts match that version; each edit of the agent's own that a seed replaces is kept in `~/.local/state/live-apply/NAME/`, so harvest its lessons into the kit before publishing that version. An agent already on the newest version is left as it is. Asks for any key the new version requires, and refuses a changed Slack app manifest or a new MAJOR (recreate the agent then). |
-| `troupe resize NAME [--cpu N\|max] [--memory GiB\|max] [--storage GiB\|max] [--docker GiB\|max]` | Changes an agent's sizes, keeping everything it has: troupe records them and moves the agent into a new VM at them. `max` is as for `create`, with the agent's own VM not counted against it. The root disk can only grow; the new VM's Docker disk starts empty at any size (images and cache are rebuilt). With no sizes it is a plain move into a fresh VM. If the move fails before it begins, the old sizes stay. The old VM's image is removed once the new VM runs. |
+| `troupe start NAME`, `troupe stop NAME` | Starts the agent's VM and keeps it starting at boot; lets the agent finish its work, then stops its VM and keeps it stopped. |
+| `troupe restart NAME` | Restarts the gateway inside the VM once the agent's work is done, and waits until it is back. The VM keeps running. |
+| `troupe reset NAME [--check]` | Factory reset after you confirm: the agent starts fresh from the kit version it is pinned to (the one it was created from, or upgraded to), keeping itself and its keys. `--check` only proves a reset would pass its preflight. |
+| `troupe delete NAME` | Removes the agent after you type its name as shown ("Mr. Doyle", not `mr-doyle`): its VM and the VM's image, its keys, receipts, recovery backups, logs and the folder troupe wrote for it. The name is then free. It reminds you to revoke its keys at their providers and delete its Slack app. |
+| `troupe upgrade NAME` | Moves the agent into a new VM on the newest version of its kit (same MAJOR), keeping Hermes's state (memory, sessions, skills, settings) and `/home/agent/workspace` only, then makes its seeded skills and scripts match that version; each edit of the agent's own that a seed replaces is kept in `~/.local/state/live-apply/NAME/`, so harvest its lessons into the kit before publishing that version. An agent already on the newest version is left as it is. Asks for any key the new version requires, and refuses a changed Slack app manifest or a new MAJOR (create the agent again then). |
+| `troupe rebuild NAME` | Moves the agent into a new VM on the kit version it already has, keeping the same as `upgrade`. For a VM that is damaged but still boots. It finishes an upgrade that stopped partway too. |
+| `troupe resize NAME [--cpu N\|max] [--memory GiB\|max] [--storage GiB\|max]` | Changes the agent's CPUs, memory or root disk in place: the same VM, with both disks and everything on them. `max` is as for `create`, with the agent's own VM not counted against it. The root disk can only grow. The Docker disk keeps the size it was created with: `msb` cannot resize it. |
 
 `reset` and `delete` ask you to confirm, then for sudo before any work; `chat` needs no sudo.
 
 ### The resource budget
 
-`create`, `start`, `resize` and `reset` first compare what the agent
-needs with what the machine has, counting every sandbox sbx runs, troupe's or not:
+`create`, `start`, `resize`, `reset`, `upgrade` and `rebuild` first compare what the agent
+needs with what the machine has, counting every VM of troupe's:
 
 | Resource | Counted | Available |
 |---|---|---|
-| Memory | every running VM's declared memory, plus 1.25 GiB each (a full VM's host memory peaks about 1 GiB above its guest size, and its `sbx exec` process holds about 100 MiB) | the machine's memory, minus the sandbox daemon's own and a 2 GiB reserve |
+| Memory | every running VM's declared memory, plus 1.25 GiB each for the VM's own overhead | the machine's memory, minus a 2 GiB reserve |
 | CPUs | every running VM's vCPUs | the machine's CPU threads (`nproc`) and half again: VMs idle between bursts, so shared CPUs only slow a burst down (memory is never overcommitted) |
 | Disk | what every VM disk may still grow (they are sparse), plus a new agent's disks | the free space on their filesystem, minus 10% of it |
 
-A gateway unit that is up counts as running, since it boots its VM again within seconds. Over
+A VM unit that is up counts as running, since it boots its VM again within seconds. Over
 budget, troupe shows by how much and asks you to confirm; `--force` confirms, for scripts, and
 `reset --check` reports it as a failure without asking. It refuses what cannot work at all:
-one agent wanting more memory or CPUs than the machine has, and a running sandbox whose size sbx
+one agent wanting more memory or CPUs than the machine has, and a running VM whose size `msb`
 does not report. A host figure it cannot read (memory, the disks' filesystem) is noted and not
 checked.
 
-Public kits need no token: Docker, sbx and its daemon all read them without a login, which
-troupe checks by reading the kit's manifest with an empty Docker configuration. A private
-registry needs one token that can read the kits (on GitHub, a classic token with
-`read:packages`). sbx pulls the VM's image only with its own registry credential, and troupe
-reads the kit through Docker, so the first `create` asks for the token once and stores it in
-both (`sbx secret set --registry`, `docker login`), each on stdin. When the registry says it
+Public kits need no token: troupe checks that by reading the kit's manifest with an empty
+Docker configuration. A private registry needs one token that can read the kits (on GitHub, a
+classic token with `read:packages`): troupe reads the kit through Docker only, so the first
+`create` asks for the token once and logs Docker in with it, on stdin. When the registry says it
 holds no such kit, which GitHub's does for a login that may read there, `create` says so ("the
 registry holds no REGISTRY/TYPE kit: check the type's name"). To anyone else GitHub's answers
 alike for a kit it does not hold and one a login may not read, so a mistyped type looks refused too: when
@@ -181,58 +179,71 @@ apart and asks for a token, saying first that the kit may not exist.
 ### The kit's label
 
 A kit tells troupe what `create` asks for and allocates in one image label,
-`org.host.troupe.kit`: a JSON document with a `format` number, the default sizes (`defaults`),
-the settings (`settings`) and the services (`services`). troupe owns that format, and its dev
+`org.host.troupe.kit`: a JSON document with a `format` number (2), the default sizes
+(`defaults`), the settings (`settings`) and the services (`services`). A service is one key:
+its `name`, the `prompt` and `help` shown when it is asked, whether it is `required`, whether
+it is one of the two Slack tokens (`slack`), the variable the agent reads it from (`env`: not one
+the system, `msb` or Hermes reads, such as `PATH`, `TMPDIR` or `SSL_CERT_FILE`) and
+the hosts it may be sent to (`hosts`). troupe owns that format, and its dev
 build's `troupe kit label DIR` is the label's only producer and a kit's check before it is
 published ([development](docs/development.md)). Reading is tolerant and publishing is strict:
 `create` skips a field it does not know, so a kit may add one without locking out installed
 troupes, while `troupe kit label` refuses one. `format` grows only for a change an older troupe
-must not ignore: a kit in a newer format is refused with "run `troupe update`", and a kit with
-no label (published before the label existed) is refused as too old, for `create` and as the
-target of an `upgrade`. An agent already on such a kit keeps working (`reset`, `resize`,
-`secret`), from the files troupe kept when it was created.
+must not ignore: a kit in a newer format is refused with "run `troupe update`", and a kit in
+format 1 (made for Docker Sandbox) or with no label is refused as too old, for `create` and as
+the target of an `upgrade`.
 
-## Resetting and resizing
+## Resetting, upgrading and resizing
 
 `troupe reset NAME` lets the agent finish its current work, deletes its VM and creates a fresh
-one from its kit and seeds, wires its keys again, sets up Slack and its kit, and starts it.
-`troupe resize NAME` moves the agent into a new VM and keeps its state: a quiesced Hermes backup
-and a workspace archive of the old VM, its removal (authorized only by that backup), the new
-VM, the state and workspace restored, keys and Slack wired (the Slack app's scopes and boundary
-were proven at create, so a move checks only the VM's side), then one model turn through the
-moved agent proves it works; nothing asks you after sudo. Hermes is updated in the new VM only
-when its image lacks the agent's commit. The quiesced pre-move backup stays with the receipts
-as the restore point. Each step of either leaves a receipt, so an interrupted run resumes when
-run again. Before any downtime, a resize checks the host can hold both archives above a 50 GiB
-reserve, counting what the root filesystem actually holds (as the VM reports it, plus a tenth)
-rather than its declared size, so an agent with a large, mostly empty disk can still move; each
-archive is still capped while it streams, whatever the VM said.
+one from its kit and seeds, with its keys declared again, sets up Slack and its kit, and starts it.
+`troupe upgrade NAME` moves the agent into a new VM from the newer kit and keeps its state: a
+quiesced Hermes backup and a workspace archive of the old VM, its removal (authorized only by
+that backup), the new VM, the state and workspace restored, then one model turn through the
+moved agent proves it works; nothing asks you after sudo and the keys. Only Hermes's state and
+`/home/agent/workspace` move: the Docker disk (images, volumes, build cache) and everything else
+on the root disk (packages installed there, files outside the workspace) start empty. The
+quiesced backup stays with the receipts as the restore point. `troupe rebuild NAME` is the same
+move onto the version the agent already has. Each step of these leaves a receipt, so an
+interrupted run resumes when run again. Once a move has the backup and begins to remove the old
+VM, the backup is the agent's state: `troupe start` refuses until the move is finished. Before any downtime, a move checks the host can hold both
+archives above a 50 GiB reserve, counting what the root filesystem actually holds (as the VM
+reports it, plus a tenth) rather than its declared size; each archive is still capped while it
+streams, whatever the VM said.
 
-`troupe reset NAME --check` proves the reset's preflight would pass (sandboxd, the keys, the
-units, the machine's budget and the kit) and changes nothing but the host's build cache: no
+`troupe resize NAME` moves nothing: it lets the agent finish its work, stops its VM, changes the
+VM's sizes with `msb modify`, starts it again and checks the sizes from inside. Interrupted or
+failed at any point, it starts an agent that was running again; so does `secret set`.
+
+The commands that act on an agent refuse to run with `TROUPE_MSB_HOME` set: its unit runs its VM
+from `~/.troupe/msb`.
+
+`troupe reset NAME --check` proves the reset's preflight would pass (the keys, the unit, the
+machine's budget and the kit) and changes nothing but the host's build cache: no
 prompt, no sudo, no exec into the VM. `--yes` answers reset's question, for scripts; `--force`,
 as in every command, only confirms an agent over the machine's budget.
 
 ## Secrets
 
-`troupe secret set AGENT SERVICE` asks for a key without showing it, stores it at the agent's
-[key protection](#key-protection) and gives the agent's sandbox access to it; `troupe secret
-check AGENT` proves every key stored, readable by sandboxd and wired, without reading one. An agent's
-services are those its kit's label declares: native ones, which sbx injects for the
-hosts named, and placeholders, which the agent sees as a stand-in value that sbx replaces on
-the way out.
+`troupe secret set AGENT SERVICE` asks for a key without showing it and stores it at the agent's
+[key protection](#key-protection). A VM takes its keys when it starts, so `set` then lets a
+running agent finish its work and starts its VM again (the same VM, with everything on it); a
+service the VM does not have yet is declared to it first (`msb modify NAME --secret
+VARIABLE@HOSTS`). `troupe secret check AGENT` proves every key stored and readable, and
+declared to the VM for exactly the hosts its kit names, without showing one. An agent's
+services are those its kit's label declares.
 
 ### Key protection
 
 Keys live under `~/.local/state/credentials/NAME/`, in private folders. `create` keeps each new
-agent's keys the strongest way the machine offers, records it in that folder's `tier` file
-(none means TPM: agents created before tiers), and keeps it for the agent's life:
+agent's keys the strongest way the machine offers, records it in that folder's `tier` file, and
+keeps it for the agent's life:
 
-| Tier | When | Key file | sandboxd reads it with | A copy of the disk |
+| Tier | When | Key file | Read at a VM's start with | A copy of the disk |
 |---|---|---|---|---|
 | TPM | `has-tpm2` reports full support (`systemd-analyze`, or `systemd-creds` on 256), systemd 256+ | `SERVICE.cred`, sealed by the TPM and the host key | `systemd-creds --user decrypt` | cannot read it |
 | Host key | `systemd-creds` without a usable TPM, systemd 256+ | `SERVICE.cred`, encrypted with the root-only host key | `systemd-creds --user decrypt` | can read it (the host key is on it) |
-| File | neither | `SERVICE.key`, plain, read only by you (`0400`) | `cat` | can read it |
+| File | neither | `SERVICE.key`, plain, read only by you (`0400`) | a plain read | can read it |
 
 Below the TPM, `create` says what the keys will get and asks, before sudo or any other setup;
 anything but yes, or no terminal to ask on, stops it with nothing done. No flag skips that
@@ -240,15 +251,10 @@ question. Each tier accepts only its own file format, so a weaker file never sta
 stronger agent's key. In every tier, anything running as your user, or as root, can read the
 keys: the TPM protects against a copied disk, not against this machine's own accounts.
 
-In every tier, sandboxd reads a key when an agent first needs it and goes on using its copy
-for five minutes, then reads it again on the next request. It does not read it for every
-request: a TPM unseals one key at a time for the whole machine, about a second each, so
-agents working at once would wait on each other. That copy lives in sandboxd's memory, not
-in a file troupe or sbx writes; memory can still reach swap or a crash dump, which the "copy
-of the disk" column does not cover. A key you rotate with `troupe secret set` reaches a
-running agent within five minutes: keep the old key valid at the provider until then. A
-leaked key is the opposite case: revoke it at the provider at once, and the agent's requests
-fail until it has the new one.
+A key is read only when the agent's VM starts, and from then on lives in that VM's host
+process. A key you rotate with `troupe secret set` is in use once that command has finished:
+revoke the old one at the provider then. A leaked key is revoked at the provider at once, and
+the agent's requests fail until it has the new one.
 
 ## Security model
 
@@ -258,23 +264,38 @@ answers, files, logs, names. troupe holds these lines:
 - A compromised agent cannot harm the host, other agents or the operator's data. A
   compromised agent breaking only its own `reset` or `resize` is accepted: it can already
   break itself.
-- The host never parses VM data beyond small, size-capped JSON answers, decoded into typed
-  values with counted lists. Archives from a VM are only hashed and stored on the host. They
+- The host never parses VM data beyond small JSON answers, each capped at 1 MiB (16 MiB for the
+  two that carry the agent's skill files: an upgrade's last step and the dev build's harvest).
+  Archives from a VM are only hashed and stored on the host. They
   are checked and unpacked inside a VM, with the same parser the restore uses.
 - Every stream from a VM is size-capped and never writes into a free-space reserve. Every
-  wait has a deadline.
+  wait has a deadline, except for you: a prompt (sudo's included) and `troupe chat` last until
+  you end them.
+- `msb exec` boots a stopped VM, so troupe asks `msb` first and runs nothing in a VM that is not
+  running. Every `msb` call gets a short list of variables, never the environment troupe was
+  run with: a key exported in your shell cannot reach a VM.
 - VM text reaches a terminal or a log only escaped. Secrets travel only on stdin, or in the
   environment of the one host tool that uses them, never in arguments, logs or output.
 - `troupe chat` is the one exception to escaping: it is the operator's own session with the
-  agent, like `sbx exec -it`, so the chat's bytes reach the terminal raw. It runs only for an
+  agent, like `msb exec --tty`, so the chat's bytes reach the terminal raw. It runs only for an
   agent that is already running.
-- On the microsandbox backend an agent's keys are in the memory and the environment of its
-  VM's host process (`msb`), which runs as the host user, for as long as the VM runs. At each
-  start `msb` also writes them to a temporary file it has already unlinked; troupe points that
-  at `/dev/shm`, so it is in memory and never on a disk. They are in no file under `msb`'s
-  state. Hosts a key is not for are checked by the name in the TLS handshake
-  only: their requests are not decrypted, so a placeholder sent to one of them is not
-  noticed. The placeholder is never the key.
+- **Keys never enter the VM.** `msb` takes each key from the environment of the one command
+  that starts the VM (`troupe vm start`, which decrypts them for that command only) and keeps
+  it in the VM's host process, which runs as the host user, for as long as the VM runs. The
+  VM sees a placeholder in the key's variable. When a request from the VM to one of the hosts
+  the kit declared for that key carries the placeholder in a header, `msb` puts the key in its
+  place on the way out; to any other host the placeholder goes as it is, and it is never the
+  key. A placeholder in a URL is not replaced.
+- **TLS is inspected only where a key goes.** `msb` decrypts HTTPS only to the hosts a key is
+  declared for, with a certificate authority of its own that the VM trusts. Every other host's
+  TLS passes untouched, checked by the name in its handshake only, so containers and builds in
+  the VM need no extra certificate. `create`, `reset`, `upgrade` and `rebuild` check, from inside
+  the new VM, which certificate `ghcr.io` presents, and refuse an `msb` that inspects every host.
+  The check is skipped for an agent with a key for `ghcr.io` itself, and no other command makes it.
+- **Network.** Only DNS and HTTPS (port 443) to public addresses leave the VM.
+- **Keys on the host.** At each start `msb` also writes the keys to a temporary file it has
+  already unlinked; troupe points that at `/dev/shm`, so it is in memory. It, like the VM's own
+  process, reaches a disk only where the machine swaps: encrypt the swap, or have none. They are in no file under `msb`'s state, in no argument and in no log.
 - A published kit is the publisher's, trusted because the operator chose the
   registry: troupe lists no types of its own, so the `registry` setting is the one gate on what
   `create` can make, and whoever can push to it decides what an agent's keys reach. Its files
@@ -286,39 +307,18 @@ answers, files, logs, names. troupe holds these lines:
   from the image it pinned and pulled. An agent is pinned to the version it was created from
   until you run `troupe upgrade`.
 
-## The microsandbox backend (experimental)
+## The host unit and the guest unit
 
-`troupe create TYPE --name NAME --backend microsandbox` runs the new agent's VM with
-[microsandbox](https://github.com/superradcompany/microsandbox) (`msb`) instead of Docker
-Sandbox. The backend is recorded with the agent and cannot be changed later. It is experimental:
-`create`, `start`, `stop`, `chat`, `drain` and `delete` work on such an agent; `reset`, `resize`,
-`upgrade`, `restart`, `reseed` and `secret` are refused on it for now. It needs a published kit
-whose native services are ones troupe knows the variable of (`venice`, `github`). Docker Sandbox
-must still be installed and healthy: the machine's checks and its budget read it.
+Each agent has one unit on the host and one in its VM:
 
-What differs from a Docker Sandbox agent:
-
-- **The VM.** troupe builds the VM's image with Docker from the pinned kit (adding systemd and
-  the agent's seeds), hands it to `msb` and keeps no copy in Docker. `msb`'s state (the VM's
-  disks, the image) lives in `~/.troupe/msb` (a private folder of troupe's own: `msb` refuses one under a folder another account could write to, as `~/.local` often is), apart from any `msb` you use yourself.
-- **The gateway.** The VM runs systemd, and the gateway is a service of it. The host unit is
-  `hermes-vm@NAME.service`: it starts the VM (`troupe vm start`) and stops it (`troupe vm stop`,
-  which stops the gateway first). The VM needs no daemon and no holder: it is one process,
-  and it keeps running with nothing attached.
-- **Keys.** `msb` takes each key from the environment of the command that starts the VM, keeps
-  it in the VM's process and gives the VM a placeholder (for a native key the same `proxy-managed` the kits send on Docker Sandbox). troupe decrypts the
-  keys only for that command, at every start.
-- **Network.** Only DNS and HTTPS (port 443) to public addresses leave the VM. `msb` decrypts
-  HTTPS only to the hosts a key is for, to put the key in; every other host's TLS passes
-  untouched, so containers and builds inside the VM need no extra certificate. This needs an
-  `msb` whose TLS bypass list takes `*` to mean "every host no secret names"
-  (upstream [issue 2349](https://github.com/superradcompany/microsandbox/issues/2349)). An `msb`
-  without it accepts the `*` and inspects every host instead, so `create` checks from inside
-  the new VM which certificate a host with no key presents, and refuses the VM when it is
-  `msb`'s own.
-
-It needs `msb` on `PATH` or in `~/.local/bin`, and the installer's `hermes-vm@.service` (run the
-installer again after upgrading troupe). `troupe doctor` does not check `msb` yet.
+- **`hermes-vm@NAME.service`, on the host, owns the VM.** It starts it (`troupe vm start`:
+  read the keys, `msb start`) and stops it (`troupe vm stop`: stop the gateway in the VM, then
+  shut the VM down), and starts it again at boot or when it dies. The VM is one process of that
+  unit: there is no daemon. `msb`'s state (the VMs' disks and images) lives in `~/.troupe/msb`, a
+  private folder of troupe's own, apart from any `msb` you use yourself.
+- **`hermes-gateway.service`, in the VM, owns the gateway.** The kit's image runs systemd and
+  ships this unit; troupe enables, starts, stops and restarts it through the VM's systemd, and
+  reads from it whether the gateway runs. `troupe restart` restarts only this unit.
 
 ## Build
 
@@ -330,20 +330,18 @@ CGO_ENABLED=0 go build -o ~/.local/bin/troupe ./cmd/troupe
 
 ## Where troupe keeps things
 
-An agent's environment lives in troupe's data folder (`$XDG_DATA_HOME/troupe`, else
-`~/.local/share/troupe`): `agents/NAME/` composes its published kit, pinned by version, and
-itself; troupe keeps that kit's files in `kits/TYPE-VERSION/`. Machine settings (`timezone`,
+An agent's record and seeds live in troupe's data folder (`$XDG_DATA_HOME/troupe`, else
+`~/.local/share/troupe`): `agents/NAME/` (`agent.json`: its kit, pinned by version, its sizes
+and its services); troupe keeps that kit's files in `kits/TYPE-VERSION/`. Machine settings (`timezone`,
 `collector-timer`, `registry`, `slack-boundary-public`, `slack-boundary-private`) live in
 `~/.config/troupe/config.json`; change them with `troupe config`. Keys are kept under
-`~/.local/state/credentials/NAME/` ([key protection](#key-protection)).
+`~/.local/state/credentials/NAME/` ([key protection](#key-protection)), and the VMs under
+`~/.troupe/msb`.
 
 ## Host and guest
 
-On the host troupe needs only Linux with systemd, `sbx` and sudo (`start` and `stop` ask for it
-once), ideally `systemd-creds` with a TPM for keys ([key protection](#key-protection)), and the docker CLI with buildx for `create`,
-`reset` and `resize` (`create` pulls the agent's published kit to read it; `reset` and `resize`
-also build the agent's own small kit into the host's build cache, the one `sbx env create` uses,
-before the old VM is removed);
-it never runs Python there. Inside each VM it
-installs its guest jobs (`guest/`) and runs them on Hermes's own Python, because they call
-Hermes's functions.
+On the host troupe needs only Linux with systemd, `msb` and sudo (to drive the agents' units),
+ideally `systemd-creds` with a TPM for keys ([key protection](#key-protection)), and the docker
+CLI with buildx to pull a kit and build an agent's VM image; it never runs Python there. Inside
+each VM it installs its guest jobs (`guest/`) and runs them on Hermes's own Python, because they
+call Hermes's functions.

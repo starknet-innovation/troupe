@@ -11,37 +11,41 @@ import (
 	"time"
 
 	"github.com/starknet-innovation/troupe/internal/budget"
+	"github.com/starknet-innovation/troupe/internal/msb"
 	"github.com/starknet-innovation/troupe/internal/progress"
-	"github.com/starknet-innovation/troupe/internal/sbx"
 )
 
-// budgetHost fakes a 30 GiB machine whose daemon holds 1 GiB (27 GiB for agents), where sbx runs
-// one sandbox of 10 GiB and lists a stopped one; it returns the runner and the printer's output.
-func budgetHost(t *testing.T) (sbx.Runner, *progress.Printer, *bytes.Buffer) {
+// budgetHost fakes a 29 GiB machine (27 GiB for agents) where msb runs one VM of 10 GiB, other,
+// and lists a stopped one, grace; it returns the runner and the printer's output.
+func budgetHost(t *testing.T) (msb.Runner, *progress.Printer, *bytes.Buffer) {
 	t.Helper()
 	return budgetHostIn(t, t.TempDir())
 }
 
-func budgetHostIn(t *testing.T, dir string) (sbx.Runner, *progress.Printer, *bytes.Buffer) {
+// budgetHostIn's fake msb answers ls from ls.json when dir holds one, and inspect NAME from
+// inspect-NAME.json, failing for a VM that has none.
+func budgetHostIn(t *testing.T, dir string) (msb.Runner, *progress.Printer, *bytes.Buffer) {
 	t.Helper()
 	write := func(name, text string, mode os.FileMode) {
 		os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755)
 		os.WriteFile(filepath.Join(dir, name), []byte(text), mode)
 	}
-	write("meminfo", "MemTotal: 31457280 kB\n", 0o644)
-	write("sandboxd/sandboxd.pid", "77\n", 0o644)
-	write("proc/77/status", "VmRSS: 1048576 kB\n", 0o644)
-	write("sbx", `#!/bin/sh
+	write("meminfo", "MemTotal: 30408704 kB\n", 0o644)
+	write("inspect-other.json", `{"config":{"resources":{"cpus":6,"memory_mib":10240}}}`, 0o644)
+	write("inspect-grace.json", `{"config":{"resources":{"cpus":8,"memory_mib":12288}}}`, 0o644)
+	write("msb", `#!/bin/sh
 d=$(dirname "$0")
-[ "$1" = ls ] && { cat "$d/ls.json" 2>/dev/null || echo '[{"name":"other","id":"o","status":"running","cpus":6,"memory_mib":10240},{"name":"grace","id":"g","status":"stopped","cpus":8,"memory_mib":12288}]'; }
-exit 0
+case "$1" in
+  ls) cat "$d/ls.json" 2>/dev/null || echo '[{"name":"other","created_at":"2026-01-02T03:04:05Z","status":"Running"},{"name":"grace","created_at":"2026-01-03T03:04:05Z","status":"Stopped"}]' ;;
+  inspect) cat "$d/inspect-$2.json" 2>/dev/null || exit 1 ;;
+esac
 `, 0o755)
 	originalUp := unitUp
 	unitUp = func(name string) bool { _, err := os.Stat(filepath.Join(dir, "up-"+name)); return err == nil }
 	t.Cleanup(func() { unitUp = originalUp })
 	original := budgetPaths
 	budgetPaths = func() budget.Paths {
-		return budget.Paths{Meminfo: filepath.Join(dir, "meminfo"), Proc: filepath.Join(dir, "proc"), Sandboxd: filepath.Join(dir, "sandboxd")}
+		return budget.Paths{Meminfo: filepath.Join(dir, "meminfo"), Home: filepath.Join(dir, "home")}
 	}
 	t.Cleanup(func() { budgetPaths = original })
 	// 16 cores whatever the machine running the tests has: the real count would decide the CPU
@@ -51,7 +55,7 @@ exit 0
 	t.Cleanup(func() { budgetMeasure = originalMeasure })
 	var out bytes.Buffer
 	printer := &progress.Printer{Agent: "Jane", Out: &out, Err: &out, Now: time.Now}
-	return sbx.Runner{Binary: filepath.Join(dir, "sbx"), Log: filepath.Join(dir, "log"), Probe: func(context.Context) error { return nil }}, printer, &out
+	return msb.Runner{Binary: filepath.Join(dir, "msb"), Log: filepath.Join(dir, "log")}, printer, &out
 }
 
 func TestTheBudgetPassesWhatFits(t *testing.T) {
@@ -105,7 +109,7 @@ func TestACheckReportsOverBudgetWithoutAsking(t *testing.T) {
 	}
 }
 
-// A sandbox whose gateway unit is up counts as running even while its VM is momentarily stopped.
+// A VM whose unit is up counts as running even while its VM is momentarily stopped.
 func TestAnAgentWhoseUnitIsUpCounts(t *testing.T) {
 	dir := t.TempDir()
 	runner, printer, out := budgetHostIn(t, dir)
@@ -117,13 +121,39 @@ func TestAnAgentWhoseUnitIsUpCounts(t *testing.T) {
 	}
 }
 
-// A running sandbox whose size sbx does not report is refused: never counted as nothing.
+// A running VM whose size msb does not report is refused: never counted as nothing.
 func TestAnUnreadableSizeIsRefused(t *testing.T) {
 	dir := t.TempDir()
 	runner, printer, out := budgetHostIn(t, dir)
-	os.WriteFile(filepath.Join(dir, "ls.json"), []byte(`[{"name":"other","id":"o","status":"running"}]`), 0o644)
+	os.Remove(filepath.Join(dir, "inspect-other.json"))
 	err := checkBudget(env{ctx: context.Background(), out: out, err: out}, runner, printer, budget.Want{Name: "jane", CPUs: 1, MemoryGiB: 1}, forcedBudget)
-	if err == nil || !strings.Contains(err.Error(), "the size of the running sandbox other could not be read") {
+	if err == nil || !strings.Contains(err.Error(), "the size of the running VM other could not be read") {
+		t.Fatalf("err %v", err)
+	}
+}
+
+// A stopped VM that msb cannot inspect is still listed, at no size: it commits nothing, and the
+// budget is checked without it. Once its unit is up it counts as running, and is refused.
+func TestAStoppedVMWithoutSizesIsListedAndARunningOneRefused(t *testing.T) {
+	dir := t.TempDir()
+	runner, _, out := budgetHostIn(t, dir)
+	os.Remove(filepath.Join(dir, "inspect-grace.json"))
+	e := env{ctx: context.Background(), out: out, err: out}
+	listed, err := vms(e, runner)
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("%+v %v", listed, err)
+	}
+	for _, vm := range listed {
+		want := budget.VM{Name: "other", CPUs: 6, MemoryMiB: 10240, Running: true}
+		if vm.Name == "grace" {
+			want = budget.VM{Name: "grace"}
+		}
+		if vm != want {
+			t.Errorf("%+v, want %+v", vm, want)
+		}
+	}
+	os.WriteFile(filepath.Join(dir, "up-grace"), nil, 0o644)
+	if _, err := vms(e, runner); err == nil || !strings.Contains(err.Error(), "the size of the running VM grace could not be read") {
 		t.Fatalf("err %v", err)
 	}
 }

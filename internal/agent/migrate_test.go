@@ -1,62 +1,22 @@
 package agent
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-// migrateSbx extends the recreate fake: workspace streams, archive copies and the backup jobs.
-const migrateSbx = `#!/bin/sh
-d=$(dirname "$0")/..
-case "$*" in
-  *"-cpf -"*) echo "sbx workspace export" >> "$d/calls"; [ -f "$d/fail-export" ] && exit 1
-    if [ -f "$d/bigws" ]; then yes | head -c 200000; exit 0; fi
-    echo TARDATA; exit 0 ;;
-  *"-tf -"*) cat > /dev/null; echo "sbx workspace check" >> "$d/calls"; exit 0 ;;
-  *"-xpf -"*) cat > "$d/restored-workspace"; echo "sbx workspace restore" >> "$d/calls"; exit 0 ;;
-esac
-if [ "$1" = cp ]; then echo "sbx cp $2 $3" >> "$d/calls"; exit 0; fi
-case "$*" in
-  *" cat -- "*) echo "sbx stream out" >> "$d/calls"
-    cat "$d/backup.zip"; [ -f "$d/tamper" ] && printf x; exit 0 ;;
-  *'cat > "$1"'*) cat > /dev/null; echo "sbx stream in" >> "$d/calls"; exit 0 ;;
-esac
-if [ "$1" = exec ]; then
-  case "$*" in
-    *" fresh"*) cat > /dev/null; echo "job fresh" >> "$d/calls"
-      # Like the real job: a VM something was restored into is no longer fresh.
-      if [ -f "$d/restored-workspace" ]; then echo '{"status": "failed", "class": "workspace_not_empty"}'; exit 1; fi
-      echo '{"status": "passed"}'; exit 0 ;;
-    *" backup make"*) cat > /dev/null; echo "job backup make" >> "$d/calls"
-      [ -f "$d/fail-backup" ] && { echo '{"status": "failed", "class": "native_backup_failed"}'; exit 1; }
-      # The VM's own check refuses names the restore would not write exactly.
-      [ -f "$d/external" ] && { echo '{"status": "failed", "class": "archive_external_path_not_allowed"}'; exit 1; }
-      python3 -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], "w"); z.writestr("state.db", "x"); z.close()' "$d/backup.zip"
-      sum=$(sha256sum "$d/backup.zip" | cut -d" " -f1); size=$(stat -c %s "$d/backup.zip")
-      echo "{\"status\": \"passed\", \"lock_existed\": false, \"commit\": \"0123456789abcdef0123456789abcdef01234567\", \"sha256\": \"$sum\", \"size\": $size}"; exit 0 ;;
-  esac
-fi
-exec "$(dirname "$0")/sbx-recreate" "$@"
-`
-
 func newMigrateRig(t *testing.T) *rig {
 	r := newRig(t)
-	bin := filepath.Join(r.dir, "bin")
-	os.Rename(filepath.Join(bin, "sbx"), filepath.Join(bin, "sbx-recreate"))
-	os.WriteFile(filepath.Join(bin, "sbx"), []byte(migrateSbx), 0o755)
-	r.agent.Command = "migrate"
+	r.agent.Command = "upgrade"
 	// A host with plenty of room unless a test says otherwise.
 	r.agent.Free = func(string) (int64, error) { return 1 << 50, nil }
 	return r
 }
 
-func t0() context.Context { return context.Background() }
-
 func (r *rig) migrate() error {
-	return r.agent.Migrate(t0(), r.opts)
+	return r.agent.Migrate(r.ctx, r.opts)
 }
 
 func (r *rig) migration(name string) string {
@@ -68,14 +28,23 @@ func TestMigrateRunsEveryStepInOrder(t *testing.T) {
 	if err := r.migrate(); err != nil {
 		t.Fatalf("%v\n%s%s\ncalls:\n%s", err, r.out.String(), r.err.String(), r.calls())
 	}
-	r.order("systemctl stop collector.timer", "holder start", "job slack channel", "job drain",
-		"systemctl stop hermes-gateway@ada.service", "job gateway-stopped", "job backup make", "sbx stream out",
-		"job backup clean 0", "sbx workspace export", "sbx workspace check",
-		"sbx rm", "holder stop", "created with 20g", "holder start", "job fresh",
-		"job align 0123456789abcdef0123456789abcdef01234567", "sbx stream in", "job restore", "sbx workspace restore",
-		"sbx secret set-custom", "job slack move", "systemctl enable hermes-gateway@ada.service",
-		"systemctl start hermes-gateway@ada.service", "job ready --platform slack", "holder stop",
-		"job selftest", "systemctl start collector.timer")
+	// The image is proven to build before any downtime; the backup is taken with the gateway
+	// stopped in the VM and the VM up, under its unit until the removal.
+	r.order("systemctl stop collector.timer", "docker build cacheonly", "job slack channel", "job drain",
+		"guest systemctl stop hermes-gateway.service", "job stop-gateway", "job gateway-stopped", "job backup make", "msb stream out",
+		"job backup clean 0", "msb workspace export", "msb workspace check", "job gateway-stopped", "job gateway-stopped",
+		"systemctl disable --now hermes-vm@ada.service", "msb remove --force ada", "created with keys",
+		"systemctl start hermes-vm@ada.service", "job issuer ghcr.io", "job fresh",
+		"job align 0123456789abcdef0123456789abcdef01234567", "msb stream in", "job restore", "msb workspace restore",
+		"job slack move", "systemctl enable hermes-vm@ada.service", "guest systemctl enable --now hermes-gateway.service",
+		"job ready --platform slack", "job selftest", "systemctl start collector.timer")
+	before := r.calls()[:strings.Index(r.calls(), "msb remove")]
+	if strings.Contains(before, "msb stop") || strings.Contains(before, "systemctl stop hermes-vm@") || strings.Contains(r.calls(), "BOOTED") {
+		t.Fatalf("the VM was stopped before its backup was done:\n%s", before)
+	}
+	if out := r.out.String(); !strings.Contains(out, "Ada upgrade: started. Moving Ada into a new VM with its state") || !strings.Contains(out, "Ada upgrade: ok") {
+		t.Fatalf("output:\n%s", out)
+	}
 	// A move checks the VM, not the Slack app: no scope or boundary probes (the guest's setup).
 	if strings.Contains(r.calls(), "job slack setup") {
 		t.Fatalf("a move ran the creation's Slack probes:\n%s", r.calls())
@@ -121,15 +90,18 @@ func (r *rig) completedMigrations() []string {
 
 func TestFailedBackupSetsTheAttemptAsideAndRestartsTheOriginal(t *testing.T) {
 	r := newMigrateRig(t)
-	r.write("fail-backup", "")
-	if err := r.migrate(); err == nil {
-		t.Fatal("passed")
+	r.write("fail-backup-make", "")
+	if err := r.migrate(); failureClass(err) != "planted_failure" {
+		t.Fatalf("err %v", err)
 	}
-	if strings.Contains(r.calls(), "sbx rm") {
-		t.Fatalf("removed after a failed backup:\n%s", r.calls())
+	if strings.Contains(r.calls(), "msb remove") || strings.Contains(r.calls(), "systemctl stop hermes-vm@") {
+		t.Fatalf("removed or stopped the VM after a failed backup:\n%s", r.calls())
 	}
-	r.order("systemctl stop hermes-gateway@ada.service", "job backup make", "job drain cancel",
-		"systemctl start hermes-gateway@ada.service")
+	r.order("guest systemctl stop hermes-gateway.service", "job backup make", "job drain cancel",
+		"systemctl enable hermes-vm@ada.service", "guest systemctl enable --now hermes-gateway.service")
+	if !strings.Contains(r.out.String(), "The old gateway is running again; nothing was removed") {
+		t.Fatalf("output:\n%s", r.out.String())
+	}
 	if aborted, _ := os.ReadDir(filepath.Join(r.agent.State, "ada", "aborted")); len(aborted) != 1 {
 		t.Fatalf("aborted %v", aborted)
 	}
@@ -144,7 +116,7 @@ func TestFailedDrainNeverStopsTheGateway(t *testing.T) {
 	if err := r.migrate(); err == nil {
 		t.Fatal("passed")
 	}
-	if strings.Contains(r.calls(), "systemctl stop hermes-gateway") || strings.Contains(r.calls(), "backup make") {
+	if strings.Contains(r.calls(), "guest systemctl stop") || strings.Contains(r.calls(), "systemctl stop hermes-vm@") || strings.Contains(r.calls(), "backup make") {
 		t.Fatalf("stopped or backed up after a failed drain:\n%s", r.calls())
 	}
 }
@@ -155,16 +127,16 @@ func TestOnlyThisRunsSnapshotAuthorizesRemoval(t *testing.T) {
 	r := newMigrateRig(t)
 	r.write("fail-export", "")
 	r.migrate() // backed up the state, then failed and set the attempt aside
-	os.Remove(filepath.Join(r.dir, "fail-export"))
+	r.remove("fail-export")
 	aborted, _ := filepath.Glob(filepath.Join(r.agent.State, "ada", "aborted", "*"))
 	// As if killed: the attempt, with its backup receipt, is still current.
 	os.Rename(aborted[0], r.migration(""))
 	os.WriteFile(r.migration("backup.json"), []byte(`{"schema":"quiesced-backup-v3","old_id":"old","sha256":"x","workspace_sha256":"y","hermes_commit":"0123456789abcdef0123456789abcdef01234567"}`), 0o600)
-	os.Remove(filepath.Join(r.dir, "calls"))
+	r.remove("calls")
 	if err := r.migrate(); err != nil {
 		t.Fatalf("%v\n%s", err, r.calls())
 	}
-	r.order("job backup make", "sbx workspace export", "sbx rm")
+	r.order("job backup make", "msb workspace export", "msb remove")
 	if again, _ := filepath.Glob(filepath.Join(r.agent.State, "ada", "aborted", "*")); len(again) != 1 {
 		t.Fatalf("the stale attempt was not set aside: %v", again)
 	}
@@ -178,20 +150,20 @@ func TestFailureAfterRestoreResumes(t *testing.T) {
 	if err := r.migrate(); err == nil {
 		t.Fatal("passed")
 	}
-	if strings.Contains(r.calls(), "systemctl start hermes-gateway") {
-		t.Fatalf("started a gateway after removal:\n%s", r.calls())
+	if strings.Contains(r.calls(), "guest systemctl enable") {
+		t.Fatalf("started the gateway before Slack was set up:\n%s", r.calls())
 	}
-	os.Remove(filepath.Join(r.dir, "fail-slack-move"))
-	os.Remove(filepath.Join(r.dir, "calls"))
+	r.remove("fail-slack-move")
+	r.remove("calls")
 	if err := r.migrate(); err != nil {
 		t.Fatalf("resume: %v\n%s", err, r.calls())
 	}
-	for _, step := range []string{"job drain", "sbx rm", "sbx env create", "job fresh"} {
+	for _, step := range []string{"job drain", "msb remove", "msb create", "job fresh"} {
 		if strings.Contains(r.calls(), step) {
 			t.Fatalf("the resumed run repeated %s:\n%s", step, r.calls())
 		}
 	}
-	r.order("job restore", "job slack move", "systemctl start hermes-gateway@ada.service")
+	r.order("job restore", "job slack move", "guest systemctl enable --now hermes-gateway.service")
 }
 
 func TestActivationRetryStartsWithoutRestoring(t *testing.T) {
@@ -200,15 +172,15 @@ func TestActivationRetryStartsWithoutRestoring(t *testing.T) {
 	if err := r.migrate(); err == nil {
 		t.Fatal("passed")
 	}
-	os.Remove(filepath.Join(r.dir, "calls"))
-	os.Remove(filepath.Join(r.dir, "fail-selftest"))
+	r.remove("calls")
+	r.remove("fail-selftest")
 	if err := r.migrate(); err != nil {
 		t.Fatalf("resume: %v\n%s", err, r.calls())
 	}
 	if strings.Contains(r.calls(), "job restore") || strings.Contains(r.calls(), "job align") {
 		t.Fatalf("restored again after activation:\n%s", r.calls())
 	}
-	r.order("systemctl start hermes-gateway@ada.service", "job ready", "job selftest")
+	r.order("systemctl enable hermes-vm@ada.service", "guest systemctl enable --now hermes-gateway.service", "job ready", "job selftest")
 }
 
 // A move that fails its check never finishes: the transaction stays open for a rerun.
@@ -228,7 +200,7 @@ func TestChangedArchiveIsRefused(t *testing.T) {
 	r.write("fail-slack-move", "")
 	r.migrate()
 	os.WriteFile(r.migration("workspace.tar.zst"), []byte("changed"), 0o600)
-	os.Remove(filepath.Join(r.dir, "fail-slack-move"))
+	r.remove("fail-slack-move")
 	if err := r.migrate(); err == nil || !strings.Contains(err.Error(), "archive_digest_changed") {
 		t.Fatalf("err %v", err)
 	}
@@ -238,13 +210,13 @@ func TestAMissingVMNeedsThisBackupsRemovalReceipt(t *testing.T) {
 	r := newMigrateRig(t)
 	r.write("fail-export", "")
 	r.migrate()
-	os.Remove(filepath.Join(r.dir, "fail-export"))
-	r.write("inventory.json", `[]`)
-	os.Remove(filepath.Join(r.dir, "calls"))
+	r.remove("fail-export")
+	r.vms()
+	r.remove("calls")
 	if err := r.migrate(); err == nil {
 		t.Fatal("created a VM without a backup")
 	}
-	if strings.Contains(r.calls(), "sbx env create") {
+	if strings.Contains(r.calls(), "msb create") {
 		t.Fatalf("created:\n%s", r.calls())
 	}
 }
@@ -264,7 +236,7 @@ func TestArchivesCrossOnlyAsBytes(t *testing.T) {
 	if err := r.migrate(); err != nil {
 		t.Fatalf("%v\n%s", err, r.calls())
 	}
-	if strings.Contains(r.calls(), "sbx cp") {
+	if strings.Contains(r.calls(), "msb cp") || strings.Contains(r.calls(), "msb copy") {
 		t.Fatalf("a copy tool wrote on the host:\n%s", r.calls())
 	}
 	done := r.completedMigrations()
@@ -321,7 +293,7 @@ func TestStreamsFromTheVMAreBounded(t *testing.T) {
 	if err := r.migrate(); err == nil || !strings.Contains(err.Error(), "backup_larger_than_allowed") {
 		t.Fatalf("oversized backup: %v", err)
 	}
-	if strings.Contains(r.calls(), "sbx rm") {
+	if strings.Contains(r.calls(), "msb remove") {
 		t.Fatalf("removed after an oversized backup:\n%s", r.calls())
 	}
 
@@ -331,7 +303,7 @@ func TestStreamsFromTheVMAreBounded(t *testing.T) {
 	if err := r.migrate(); err == nil || !strings.Contains(err.Error(), "workspace_larger_than_allowed") {
 		t.Fatalf("flooding workspace: %v", err)
 	}
-	if strings.Contains(r.calls(), "sbx rm") {
+	if strings.Contains(r.calls(), "msb remove") {
 		t.Fatalf("removed after a flooding workspace:\n%s", r.calls())
 	}
 	if partial, _ := filepath.Glob(filepath.Join(r.agent.State, "ada", "aborted", "*", "*.partial")); len(partial) != 0 {
@@ -347,7 +319,7 @@ func TestExternalStateOutsideTheWorkspaceIsRefusedBeforeRemoval(t *testing.T) {
 	if err := r.migrate(); err == nil || !strings.Contains(err.Error(), "archive_external_path_not_allowed") {
 		t.Fatalf("err %v", err)
 	}
-	if strings.Contains(r.calls(), "sbx rm") {
+	if strings.Contains(r.calls(), "msb remove") {
 		t.Fatalf("removed:\n%s", r.calls())
 	}
 }
@@ -360,7 +332,7 @@ func TestAnArchiveChangedInTransitIsRefused(t *testing.T) {
 	if err := r.migrate(); err == nil || !strings.Contains(err.Error(), "archive_changed_in_transit") {
 		t.Fatalf("err %v", err)
 	}
-	if strings.Contains(r.calls(), "sbx rm") {
+	if strings.Contains(r.calls(), "msb remove") {
 		t.Fatalf("removed:\n%s", r.calls())
 	}
 }
@@ -372,7 +344,7 @@ func TestTheHostNeverParsesVMArchives(t *testing.T) {
 	// Every host package that handles data from a VM; internal/guest writes its own job files
 	// into a tar for the VM and never reads one back.
 	var files []string
-	for _, dir := range []string{".", "../cli", "../sbx", "../secret", "../guard", "../registry", "../config",
+	for _, dir := range []string{".", "../cli", "../msb", "../secret", "../guard", "../registry", "../config",
 		"../progress", "../..", "../../cmd/troupe"} {
 		found, _ := filepath.Glob(filepath.Join(dir, "*.go"))
 		files = append(files, found...)
@@ -390,12 +362,12 @@ func TestTheHostNeverParsesVMArchives(t *testing.T) {
 	}
 }
 
-// After removal was authorized, a failure that still finds the old VM listed (sbx rm cut off
+// After removal was authorized, a failure that still finds the old VM listed (msb remove cut off
 // mid-way) keeps the attempt's archives: they may be the agent's only copy.
 func TestArchivesAreKeptOnceRemovalWasAuthorized(t *testing.T) {
 	r := newMigrateRig(t)
 	// The removal "fails" with the old VM still listed, after the authorization.
-	r.write("fail-rm", "")
+	r.write("fail-remove", "")
 	if err := r.migrate(); err == nil || !strings.Contains(err.Error(), "removal_failed") {
 		t.Fatalf("err %v", err)
 	}
@@ -403,7 +375,7 @@ func TestArchivesAreKeptOnceRemovalWasAuthorized(t *testing.T) {
 	if _, err := os.Stat(r.migration("state.zip")); err != nil {
 		t.Fatalf("the archives of an authorized removal were not left in place: %v", err)
 	}
-	if strings.Contains(r.calls(), "systemctl start hermes-gateway") {
+	if strings.Contains(r.calls(), "systemctl start hermes-vm@") || strings.Contains(r.calls(), "guest systemctl enable") {
 		t.Fatalf("restarted a VM whose removal was under way:\n%s", r.calls())
 	}
 }
@@ -412,60 +384,42 @@ func TestArchivesAreKeptOnceRemovalWasAuthorized(t *testing.T) {
 // the migrate: the recovery restores only what the run itself stopped.
 func TestMigrateFailureLeavesAStoppedAgentStopped(t *testing.T) {
 	r := newMigrateRig(t)
-	r.stopped("stopped")
-	r.write("fail-backup", "")
+	r.stopped()
+	r.write("fail-backup-make", "")
 	if err := r.migrate(); err == nil {
 		t.Fatal("passed")
 	}
-	if !strings.Contains(r.calls(), "systemctl stop hermes-gateway") {
+	// The backup is taken in the VM, so its unit booted it; no exec did.
+	if !strings.Contains(r.calls(), "guest systemctl stop hermes-gateway.service") || strings.Contains(r.calls(), "BOOTED") {
 		t.Fatalf("failed before the gateway stop, so the recovery was never exercised:\n%s", r.calls())
 	}
-	// Only the restart depends on the gateway: the attempt is still set aside, so a later run
-	// starts clean.
+	// Only the restart depends on the agent having been up: the attempt is still set aside, so a
+	// later run starts clean.
 	if aborted, _ := os.ReadDir(filepath.Join(r.agent.State, "ada", "aborted")); len(aborted) != 1 {
 		t.Fatalf("aborted %v", aborted)
 	}
 	if _, err := os.Stat(r.migration("")); err == nil {
 		t.Fatal("the failed attempt stayed current")
 	}
-	if strings.Contains(r.calls(), "systemctl start hermes-gateway") {
-		t.Fatalf("started the stopped agent's gateway:\n%s", r.calls())
+	// The VM the run booted is stopped again, through its unit, and no gateway is started.
+	r.order("systemctl start hermes-vm@ada.service", "job backup make", "systemctl stop hermes-vm@ada.service")
+	if !strings.Contains(r.read("vms"), "ada old Stopped") || strings.TrimSpace(r.read("unit-hermes-vm@ada.service")) != "inactive" ||
+		strings.Contains(r.calls(), "guest systemctl enable") {
+		t.Fatalf("the stopped agent was left running:\n%s", r.calls())
+	}
+	if !strings.Contains(r.out.String(), "the agent was stopped before and is stopped again") {
+		t.Fatalf("output:\n%s", r.out.String())
 	}
 }
 
-// A migrate proves its kits with sbx env plan before any change, and an open migration an older
-// troupe recorded (replacement-v2) is never resumed.
-func TestMigratePlansAndRefusesAnOlderReceipt(t *testing.T) {
+// An image that does not build stops a migrate before its backup or any removal.
+func TestMigrateStopsOnAFailingImageBuild(t *testing.T) {
 	r := newMigrateRig(t)
-	r.write("fail-create", "")
-	if err := r.migrate(); err == nil {
-		t.Fatal("passed")
-	}
-	r.order("sbx env plan "+r.opts.Kit.sbxenv, "docker build coder -f coder.yaml --output type=cacheonly",
-		"docker build ada -f ada.yaml --output type=cacheonly", "job drain", "sbx rm")
-	data, err := os.ReadFile(r.migration("preflight.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(r.migration("preflight.json"), []byte(strings.Replace(string(data), "replacement-v3", "replacement-v2", 1)), 0o600)
-	os.Remove(filepath.Join(r.dir, "fail-create"))
-	os.Remove(filepath.Join(r.dir, "calls"))
-	if err := r.migrate(); err == nil || !strings.Contains(err.Error(), "receipt_schema_outdated") {
+	r.write("fail-build", "")
+	if err := r.migrate(); failureClass(err) != "vm_image_build_failed" {
 		t.Fatalf("err %v\n%s", err, r.calls())
 	}
-	if strings.Contains(r.calls(), "sbx env create") || strings.Contains(r.calls(), "job") {
-		t.Fatalf("resumed an older migration:\n%s", r.calls())
-	}
-}
-
-// A kit that does not build stops a migrate before its backup or any removal.
-func TestMigrateStopsOnAFailingKitBuild(t *testing.T) {
-	r := newMigrateRig(t)
-	r.write("fail-build-ada", "")
-	if err := r.migrate(); err == nil || !strings.Contains(err.Error(), "kit_build_failed: ada") {
-		t.Fatalf("err %v\n%s", err, r.calls())
-	}
-	for _, step := range []string{"job drain", "backup make", "systemctl stop hermes-gateway", "sbx rm", "sbx env create"} {
+	for _, step := range []string{"job", "guest", "systemctl stop hermes-vm@", "msb remove", "msb create"} {
 		if strings.Contains(r.calls(), step) {
 			t.Fatalf("%s ran after a failed build:\n%s", step, r.calls())
 		}
@@ -484,28 +438,47 @@ func TestMigrateNeedsTheDockerCLI(t *testing.T) {
 	}
 }
 
-// A resize is a migrate whose lines say resize.
-func TestAResizeSaysSo(t *testing.T) {
+// A VM that is missing has nothing to move: its first VM comes from troupe create.
+func TestMigrateNeedsTheVM(t *testing.T) {
 	r := newMigrateRig(t)
-	r.agent.Command = "resize"
-	if err := r.migrate(); err != nil {
-		t.Fatalf("%v\n%s", err, r.calls())
+	r.vms()
+	if err := r.migrate(); failureClass(err) != "vm_missing; troupe create makes an agent's first VM" {
+		t.Fatalf("err %v", err)
 	}
-	out := r.out.String()
-	if !strings.Contains(out, "Ada resize: started. Moving Ada into a new VM with its state") || !strings.Contains(out, "Ada resize: ok") || strings.Contains(out, "Ada migrate:") {
-		t.Fatalf("output:\n%s", out)
+	if strings.Contains(r.calls(), "docker") || strings.Contains(r.calls(), "msb create") {
+		t.Fatalf("acted:\n%s", r.calls())
 	}
 }
 
-// A resize removes the replaced VM's image once the new VM runs and its receipts are filed.
-func TestAResizeRemovesTheReplacedVMsImage(t *testing.T) {
-	r := newMigrateRig(t)
-	r.write("image-ada", "sandbox-kit-assembled:old")
-	r.write("image-grace", "sandbox-kit-assembled:grace")
-	if err := r.migrate(); err != nil {
-		t.Fatalf("%v\n%s", err, r.calls())
+// A gateway that still has a process after its stop, or that Hermes itself still counts as
+// running, never lets the backup start.
+func TestABackupNeedsTheGatewayProvenStopped(t *testing.T) {
+	for plant, want := range map[string]string{"gateway-survives": "gateway_stop_failed", "fail-gateway-stopped": "gateway_not_stopped",
+		"fail-gateway-stop": "gateway_stop_failed"} {
+		t.Run(plant, func(t *testing.T) {
+			r := newMigrateRig(t)
+			r.write(plant, "")
+			if err := r.migrate(); failureClass(err) != want {
+				t.Fatalf("err %v\n%s", err, r.calls())
+			}
+			if strings.Contains(r.calls(), "backup make") || strings.Contains(r.calls(), "msb remove") {
+				t.Fatalf("backed up or removed:\n%s", r.calls())
+			}
+		})
 	}
-	r.order("sbx rm", "created with 20g", "job ready --platform slack", "job selftest", "sbx template template rm --force sandbox-kit-assembled:old")
+}
+
+// The agent's config must still enable Slack alone before the move: the new VM's Slack setup
+// would refuse it after the removal.
+func TestMigrateRefusesAnAgentWithAnotherChannelBeforeAnyDowntime(t *testing.T) {
+	r := newMigrateRig(t)
+	r.write("fail-slack-channel", "")
+	if err := r.migrate(); failureClass(err) != "slack_not_the_only_channel" {
+		t.Fatalf("err %v", err)
+	}
+	if strings.Contains(r.calls(), "job drain engage") || strings.Contains(r.calls(), "guest systemctl stop") {
+		t.Fatalf("drained or stopped:\n%s", r.calls())
+	}
 }
 
 // The room a resize needs is what the VM's root filesystem holds, not its declared size: a large
@@ -549,14 +522,73 @@ func TestRoomForAPairCountsWhatTheRootHolds(t *testing.T) {
 // space would leave it running. Its declared disk is counted instead.
 func TestRoomForAPairNeverBootsAStoppedVM(t *testing.T) {
 	r := newMigrateRig(t)
-	r.stopped("stopped")
+	r.stopped()
 	r.opts.Kit.RootGiB = 100
 	r.agent.Free = func(string) (int64, error) { return reserve + 30<<30, nil }
 	r.write("answer-disk", `{"step": "disk", "status": "passed", "used_bytes": 1024}`+"\n")
 	if err := r.migrate(); err == nil || !strings.Contains(err.Error(), "not_enough_free_space") {
 		t.Fatalf("err %v", err)
 	}
-	if strings.Contains(r.calls(), "job disk") {
+	if strings.Contains(r.calls(), "job disk") || strings.Contains(r.calls(), "BOOTED") || strings.Contains(r.calls(), "systemctl start hermes-vm@") {
 		t.Fatalf("asked a stopped VM:\n%s", r.calls())
+	}
+}
+
+// Once a move has authorized the old VM's removal, the backup is the agent's last state: an
+// interrupted removal resumes with it, and nothing starts the old VM in between.
+func TestAnInterruptedRemovalOfAMoveResumesWithItsBackup(t *testing.T) {
+	for name, stop := range map[string]func(r *rig){
+		"msb could not remove it": func(r *rig) { r.write("fail-remove", "") },
+		"a Ctrl+C in the wait":    func(r *rig) { r.interruptAt("msb remove") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newMigrateRig(t)
+			stop(r)
+			if err := r.migrate(); err == nil {
+				t.Fatal("passed")
+			}
+			r.uninterrupted()
+			if strings.TrimSpace(r.read("unit-hermes-vm@ada.service")) != "inactive" || strings.Contains(r.calls(), "systemctl enable --now hermes-vm@") {
+				t.Fatalf("the old VM was started after its removal was authorized:\n%s", r.calls())
+			}
+			if strings.Contains(r.read("vms"), "ada") {
+				if err := r.agent.Start(r.ctx); !strings.Contains(failureClass(err), "move_open") {
+					t.Fatalf("troupe start during an open move: %v", err)
+				}
+			}
+			r.remove("fail-remove")
+			r.remove("calls")
+			if err := r.migrate(); err != nil {
+				t.Fatalf("resume: %v\n%s", err, r.calls())
+			}
+			if strings.Contains(r.calls(), "job backup make") || !strings.Contains(r.read("vms"), "ada new-1 Running") || r.read("restored-workspace") != "TARDATA\n" {
+				t.Fatalf("calls:\n%s", r.calls())
+			}
+		})
+	}
+}
+
+// A Ctrl+C before the removal is authorized puts the agent back as it was, its unit enabled.
+func TestAMoveInterruptedBeforeTheAuthorizationRunsTheAgentAgain(t *testing.T) {
+	r := newMigrateRig(t)
+	r.interruptAt("systemctl disable --now hermes-vm@")
+	if err := r.migrate(); err != ErrInterrupted {
+		t.Fatalf("err %v", err)
+	}
+	r.order("systemctl disable --now hermes-vm@ada.service", "systemctl enable hermes-vm@ada.service", "guest systemctl enable --now hermes-gateway.service")
+	if !strings.Contains(r.read("vms"), "ada old Running") || strings.Contains(r.calls(), "msb remove") {
+		t.Fatalf("calls:\n%s", r.calls())
+	}
+}
+
+// A rebuild is the same move, under its own name.
+func TestARebuildIsAMoveUnderItsOwnName(t *testing.T) {
+	r := newMigrateRig(t)
+	r.agent.Command = "rebuild"
+	if err := r.migrate(); err != nil {
+		t.Fatalf("%v\n%s", err, r.calls())
+	}
+	if out := r.out.String(); !strings.Contains(out, "Ada rebuild: ok") || strings.Contains(out, "upgrade") {
+		t.Fatalf("output:\n%s", out)
 	}
 }

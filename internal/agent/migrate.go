@@ -16,10 +16,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/starknet-innovation/troupe/internal/guard"
 	"github.com/starknet-innovation/troupe/internal/guest"
+	"github.com/starknet-innovation/troupe/internal/msb"
 	"github.com/starknet-innovation/troupe/internal/progress"
-	"github.com/starknet-innovation/troupe/internal/sbx"
 )
 
 const migrateMode = "migrate"
@@ -27,12 +26,12 @@ const migrateMode = "migrate"
 var sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // reserve is the free space a migrate never writes into: a flood from the VM stops well before
-// the host's disk, which sandboxd and every other agent's VM share and grow into, is full.
+// the host's disk, which every agent's VM shares and grows into, is full.
 const reserve = 50 << 30
 
 // enoughForAPair: room for one state and one workspace archive above the reserve, checked before
 // any downtime. Each archive is at most what the root filesystem holds, as the VM reports it, plus
-// a tenth; a VM with a large disk but little on it can then still be resized. The VM's answer is
+// a tenth; a VM with a large disk but little on it can then still be moved. The VM's answer is
 // not trusted for the host's safety (room still caps each stream as it is written), and a
 // missing or absurd answer counts the declared root disk, as before.
 func (r *recreation) enoughForAPair(ctx context.Context, folder string) (bool, error) {
@@ -101,7 +100,7 @@ target=/home/agent/workspace
 test ! -L "$target"
 ! mountpoint -q "$target"
 mkdir -p "$target"
-# A holder's shell may already have this folder as its working directory: keep its inode.
+# A shell may already have this folder as its working directory: keep its inode.
 find "$target" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
 tar --zstd -xpf - --no-same-owner -C "$target"`
 )
@@ -127,22 +126,20 @@ type liveReceipt struct {
 	GatewaySignature string `json:"gateway_signature,omitempty"`
 }
 
-// Migrate moves the agent into a new VM and keeps his state: a quiesced native backup and a
-// workspace archive of the old VM, its removal (authorized only by this run's own backup), a
-// new VM built from its kits, Hermes brought up to the preserved commit, the state and
-// workspace restored, secrets and Slack wired, and the gateway started; one model turn through
-// the moved agent then proves it works. The quiesced pre-move pair stays with the receipts as
-// the restore point. Every step leaves a receipt; an interrupted run resumes. A failure before removal sets
+// Migrate moves the agent into a new VM on its kit as recorded now (an upgrade records the
+// newer version first) and keeps its state: a quiesced native backup and a workspace archive
+// of the old VM, taken with the gateway stopped and the VM up; its removal (authorized only by
+// this run's own backup); a new VM; Hermes brought up to the preserved commit; the state and
+// workspace restored; Slack set up; and the gateway started. One model turn through the moved
+// agent then proves it works. The quiesced pre-move pair stays with the receipts as the restore
+// point. Every step leaves a receipt; an interrupted run resumes. A failure before removal sets
 // the attempt aside and starts the old gateway again when this run stopped it; after removal
 // nothing is restored again.
 func (a *Agent) Migrate(ctx context.Context, o RecreateOptions) (err error) {
 	r := &recreation{Agent: a, o: o}
 	base := filepath.Join(a.stateRoot(), a.Name)
 	r.t = transaction{base: base, current: filepath.Join(base, "current"), completed: filepath.Join(base, "completed")}
-	r.label = "resize"
-	if o.Label != "" {
-		r.label = o.Label
-	}
+	r.label = a.Command // upgrade or rebuild
 	a.Printer.Print(r.label, progress.Started, fmt.Sprintf("Moving %s into a new VM with its state", a.Printer.Agent))
 	s, err := a.begin(ctx)
 	if err != nil {
@@ -158,15 +155,18 @@ func (a *Agent) Migrate(ctx context.Context, o RecreateOptions) (err error) {
 	if err := r.migratePreflight(ctx); err != nil {
 		return err
 	}
-	records := r.changing()
-	if records == nil {
-		var err error
-		if records, err = r.Runner.Inventory(ctx); err != nil {
-			return Failure{"preflight", "inventory_unreadable"}
-		}
+	records, err := r.Runner.Inventory(ctx)
+	if err != nil {
+		return Failure{"preflight", "inventory_unreadable"}
 	}
 	current := records[r.Name].ID
-	if current != "" && current == r.pre.OldID {
+	if r.unfinished(current) {
+		if err := r.discard(ctx); err != nil {
+			return err
+		}
+		current = ""
+	}
+	if current != "" && current == r.pre.OldID && !r.t.has("removal-authorized.json") {
 		if err := r.step(ctx, "backup", r.backup); err != nil {
 			return err
 		}
@@ -203,7 +203,7 @@ func (a *Agent) Migrate(ctx context.Context, o RecreateOptions) (err error) {
 	} else if err := r.step(ctx, "restore", r.restoreState); err != nil {
 		return err
 	}
-	r.gatewayStopped = false
+	r.stoppedGateway = false
 	if !r.liveCurrent() {
 		if err := r.step(ctx, "check", r.moveCheck); err != nil {
 			return err
@@ -227,22 +227,10 @@ func (a *Agent) Migrate(ctx context.Context, o RecreateOptions) (err error) {
 		At string `json:"finalized_at"`
 	}
 	readReceipt(r.t.file("finalized.json"), &finalized)
-	var authorized struct {
-		OldImage string `json:"old_image"`
-	}
-	readReceipt(r.t.file("removal-authorized.json"), &authorized)
 	if err := r.moveToCompleted(finalized.At); err != nil {
 		return err
 	}
-	done := filepath.Join(r.t.completed, finalized.At)
-	r.Printer.Print(r.label, progress.OK, "Done. Receipts: "+done)
-	// Housekeeping after the agent is back: the replaced VM's image, logged with the receipts.
-	if authorized.OldImage != "" {
-		r.Runner.Log = filepath.Join(done, "native.log")
-		if r.removeImage(ctx, r.label, authorized.OldImage) {
-			r.Printer.Print(r.label, progress.Info, "Removed the replaced VM's image "+authorized.OldImage)
-		}
-	}
+	r.Printer.Print(r.label, progress.OK, "Done. Receipts: "+filepath.Join(r.t.completed, finalized.At))
 	return nil
 }
 
@@ -257,16 +245,13 @@ func (r *recreation) migratePreflight(ctx context.Context) error {
 	if _, err := os.Stat(filepath.Join(r.t.base, "reseed", "current")); err == nil {
 		return Failure{"preflight", "recreate_transaction_pending"}
 	}
-	if guard.Suspended(r.Paths, r.Name) {
-		return Failure{"preflight", "suspended_by_a_phase_record"}
-	}
 	if err := r.o.Secrets.Sources(); err != nil {
 		return Failure{"preflight", "secret_" + err.Error() + "; troupe secret check " + r.Name}
 	}
 	if err := r.o.Units(); err != nil {
 		return Failure{"preflight", "units_not_installed: " + err.Error()}
 	}
-	if err := r.archivePrevious(ctx); err != nil {
+	if err := r.archivePrevious(); err != nil {
 		return err
 	}
 	// A resumed run logs beside its receipts; a new one opens its folder only once its
@@ -276,18 +261,13 @@ func (r *recreation) migratePreflight(ctx context.Context) error {
 			return err
 		}
 	}
-	records, err := r.preflightInventory(ctx)
-	if err != nil {
-		return Failure{"preflight", "inventory_unreadable"}
-	}
-	if err := r.o.Secrets.NoGlobals(ctx); err != nil {
-		return Failure{"preflight", err.Error()}
-	}
 	if err := r.pauseCollector(ctx); err != nil {
 		return err
 	}
-	// The collector may have run a copy while the timer was stopping: list again from here.
-	r.listing = nil
+	records, err := r.Runner.Inventory(ctx)
+	if err != nil {
+		return Failure{"preflight", "inventory_unreadable"}
+	}
 	if !readReceipt(r.t.file("preflight.json"), &r.pre) {
 		if err := r.recordMigratePreflight(ctx); err != nil {
 			return err
@@ -295,16 +275,16 @@ func (r *recreation) migratePreflight(ctx context.Context) error {
 	}
 	// Any run that still finds the original takes a new snapshot: an earlier one cannot be
 	// proven quiesced to the end (a kill or a reboot may have resumed the gateway).
-	if records[r.Name].ID != "" && records[r.Name].ID == r.pre.OldID && r.t.has("backup.json") {
+	// Except once its removal was authorized and it has not run since: that backup is the last.
+	old := records[r.Name]
+	removing := r.t.has("removal-authorized.json") && old.Status != "running" && !UnitUp(r.Name)
+	if old.ID != "" && old.ID == r.pre.OldID && r.t.has("backup.json") && !removing {
 		if err := r.setAside(); err != nil {
 			return Failure{"preflight", "earlier_attempt_not_set_aside"}
 		}
 		if err := r.recordMigratePreflight(ctx); err != nil {
 			return err
 		}
-	}
-	if err := r.currentSchema("preflight"); err != nil {
-		return err
 	}
 	if r.pre.Mode != migrateMode || r.pre.Agent != r.Name {
 		return Failure{"preflight", "receipt_from_another_transaction; review it by hand"}
@@ -320,30 +300,19 @@ func (r *recreation) migratePreflight(ctx context.Context) error {
 }
 
 func (r *recreation) recordMigratePreflight(ctx context.Context) error {
-	records, err := r.preflightInventory(ctx)
+	records, err := r.Runner.Inventory(ctx)
 	if err != nil {
 		return Failure{"preflight", "inventory_unreadable"}
 	}
 	record, exists := records[r.Name]
 	if !exists {
-		return Failure{"preflight", "sandbox_missing; troupe create makes an agent's first VM"}
-	}
-	if record.Status != "running" && record.Status != "stopped" {
-		return Failure{"preflight", "sandbox_unavailable"}
-	}
-	if !r.active() && !r.vmStopped(ctx) {
-		if result, err := r.call(ctx, 60*time.Second, "gateway-stopped"); err != nil || result["status"] != "passed" {
-			return Failure{"preflight", "gateway_stop_unproven"}
-		}
-	}
-	if err := r.plan(ctx, "preflight"); err != nil {
-		return err
+		return Failure{"preflight", "vm_missing; troupe create makes an agent's first VM"}
 	}
 	if err := r.prebuild(ctx, "preflight"); err != nil {
 		return err
 	}
-	pre := preflightReceipt{Schema: receiptSchema, RecordedAt: now(), Agent: r.Name, Mode: migrateMode,
-		OldID: record.ID, GatewayPID: r.mainPID(), TargetHermes: r.o.Kit.Hermes, Declarations: r.o.Kit.Declarations}
+	pre := preflightReceipt{RecordedAt: now(), Agent: r.Name, Mode: migrateMode,
+		OldID: record.ID, TargetHermes: r.o.Kit.Hermes, Declarations: r.o.Kit.Declarations}
 	if err := r.open(); err != nil {
 		return err
 	}
@@ -361,7 +330,7 @@ func (r *recreation) setAside() error {
 		return err
 	}
 	destination := filepath.Join(aborted, fmt.Sprintf("%s-%d", time.Now().UTC().Format("20060102T150405Z"), os.Getpid()))
-	// Once removal was authorized, the old VM may be going or gone even if sbx still lists it:
+	// Once removal was authorized, the old VM may be going or gone even if msb still lists it:
 	// that attempt's archives may be the agent's only copy, so they are kept.
 	keepArchives := r.t.has("removal-authorized.json")
 	if err := os.Rename(r.t.current, destination); err != nil {
@@ -386,7 +355,7 @@ func (r *recreation) setAside() error {
 	return nil
 }
 
-// backup quiesces the old VM and takes its state and workspace archives.
+// backup stops the old VM's gateway, with the VM up, and takes its state and workspace archives.
 func (r *recreation) backup(ctx context.Context) error {
 	if err := r.sameVM(ctx, r.pre.OldID, "backup"); err != nil {
 		return err
@@ -397,14 +366,20 @@ func (r *recreation) backup(ctx context.Context) error {
 	} else if !enough {
 		return Failure{"backup", "not_enough_free_space"}
 	}
-	if err := r.hold(ctx); err != nil {
+	// Recovery starts the gateway again only when the agent was up (or starting) right here: an
+	// agent the operator had stopped stays stopped. Read live, not from the receipt, because a
+	// resumed run follows whatever happened in between.
+	r.gatewayWasUp = r.up(ctx)
+	r.stoppedGateway = true
+	// The backup is taken in the VM: its unit runs it, booting a stopped one.
+	if err := r.adopt(ctx, "backup"); err != nil {
 		return err
 	}
 	if r.Slack {
 		// The restored config is moved into the new VM as it is: it must still enable Slack
 		// alone, or the new VM's Slack setup would refuse it after the removal.
 		if result, err := r.call(ctx, 60*time.Second, "slack", "channel"); err != nil || result["status"] != "passed" {
-			return Failure{"backup", "slack_not_the_only_channel"}
+			return r.orInterrupted(ctx, Failure{"backup", "slack_not_the_only_channel"})
 		}
 	}
 	// Current work finishes first; on failure the gateway keeps running.
@@ -414,13 +389,8 @@ func (r *recreation) backup(ctx context.Context) error {
 		}
 		return Failure{"backup", "drain_failed; the agent is still running"}
 	}
-	// Recovery starts the gateway again only when it was up (or restarting) right here: an
-	// agent the operator had stopped stays stopped, as its VM would otherwise boot. Read live,
-	// not from the receipt, because a resumed run follows whatever happened in between.
-	r.gatewayWasUp = unitUp(r.Name)
-	r.gatewayStopped = true
-	if err := r.systemctl("stop", r.Unit()); err != nil {
-		return Failure{"backup", "gateway_stop_failed"}
+	if err := r.gatewayStop(ctx); err != nil {
+		return r.orInterrupted(ctx, Failure{"backup", "gateway_stop_failed"})
 	}
 	if err := r.guestStopped(ctx, "backup"); err != nil {
 		return err
@@ -453,13 +423,15 @@ func (r *recreation) backup(ctx context.Context) error {
 	return nil
 }
 
-// guestStopped: the unit is down and no gateway runs inside the VM.
+// guestStopped: the VM runs, its systemd says the gateway's service has no process, and by
+// Hermes's own account no gateway runs in it.
 func (r *recreation) guestStopped(ctx context.Context, step string) error {
-	if r.mainPID() != "0" {
-		return Failure{step, "gateway_not_stopped"}
+	records, err := r.Runner.Inventory(ctx)
+	if err != nil || records[r.Name].Status != "running" || !r.gatewayStopped(ctx) {
+		return r.orInterrupted(ctx, Failure{step, "gateway_not_stopped"})
 	}
 	if result, err := r.call(ctx, 60*time.Second, "gateway-stopped"); err != nil || result["status"] != "passed" {
-		return Failure{step, "gateway_not_stopped"}
+		return r.orInterrupted(ctx, Failure{step, "gateway_not_stopped"})
 	}
 	return nil
 }
@@ -495,7 +467,7 @@ func (r *recreation) nativeBackup(ctx context.Context, destination, step string)
 	// troupe creates itself. A copy tool would recreate whatever the VM holds at that path (a
 	// link, a hardlink, a folder) on the host, where later steps would follow it.
 	copyErr := r.streamOut(ctx, remoteBackup, partial)
-	if errors.Is(copyErr, sbx.ErrTooLarge) {
+	if errors.Is(copyErr, msb.ErrTooLarge) {
 		os.Remove(partial)
 		r.call(ctx, 60*time.Second, "backup", "clean", map[bool]string{true: "1", false: "0"}[existed])
 		return "", Failure{step, "backup_larger_than_allowed"}
@@ -533,8 +505,9 @@ func (r *recreation) streamOut(ctx context.Context, remote, local string) error 
 	if err != nil {
 		return err
 	}
-	_, err = r.Runner.Output(ctx, sbx.Call{Args: []string{"exec", r.Name, "cat", "--", remote}, Timeout: 30 * time.Minute,
-		Stdout: file, Limit: limit})
+	_, err = r.Runner.Exec(ctx, msb.Guest{Name: r.Name, Command: []string{"cat", "--", remote}},
+		msb.Call{Timeout: 30 * time.Minute,
+			Stdout: file, Limit: limit})
 	if closeErr := file.Close(); err == nil {
 		err = closeErr
 	}
@@ -548,8 +521,8 @@ func (r *recreation) streamIn(ctx context.Context, local, remote string) error {
 		return err
 	}
 	defer file.Close()
-	_, err = r.Runner.Output(ctx, sbx.Call{Args: []string{"exec", "-i", r.Name, "sh", "-c", `umask 077; rm -f -- "$1"; cat > "$1"`, "sh", remote},
-		Stdin: file, Timeout: 30 * time.Minute})
+	_, err = r.Runner.Exec(ctx, msb.Guest{Name: r.Name, Command: []string{"sh", "-c", `umask 077; rm -f -- "$1"; cat > "$1"`, "sh", remote}},
+		msb.Call{Stdin: file, Timeout: 30 * time.Minute})
 	return err
 }
 
@@ -576,6 +549,16 @@ func openPlain(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 }
 
+// synced writes a file's data through to the disk.
+func synced(path string) error {
+	file, err := openPlain(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	return file.Sync()
+}
+
 func owner(info os.FileInfo) int {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		return int(st.Uid)
@@ -595,10 +578,10 @@ func (r *recreation) exportWorkspace(ctx context.Context, destination, step stri
 	if err != nil {
 		return err
 	}
-	_, err = r.Runner.Output(ctx, sbx.Call{Args: []string{"exec", r.Name, "sh", "-c", workspaceExport},
-		Timeout: 30 * time.Minute, Stdout: file, Limit: limit})
+	_, err = r.Runner.Exec(ctx, msb.Guest{Name: r.Name, Command: []string{"sh", "-c", workspaceExport}},
+		msb.Call{Timeout: 30 * time.Minute, Stdout: file, Limit: limit})
 	closeErr := file.Close()
-	if errors.Is(err, sbx.ErrTooLarge) {
+	if errors.Is(err, msb.ErrTooLarge) {
 		os.Remove(partial)
 		return Failure{step, "workspace_larger_than_allowed"}
 	}
@@ -619,8 +602,8 @@ func (r *recreation) workspaceReadable(ctx context.Context, path, step string) e
 		return err
 	}
 	defer file.Close()
-	if _, err := r.Runner.Output(ctx, sbx.Call{Args: []string{"exec", "-i", r.Name, "sh", "-c", workspaceCheck},
-		Stdin: file, Timeout: 30 * time.Minute}); err != nil {
+	if _, err := r.Runner.Exec(ctx, msb.Guest{Name: r.Name, Command: []string{"sh", "-c", workspaceCheck}},
+		msb.Call{Stdin: file, Timeout: 30 * time.Minute}); err != nil {
 		return Failure{step, "workspace_archive_invalid"}
 	}
 	return nil
@@ -659,71 +642,64 @@ func (r *recreation) verifyArchives() error {
 	return nil
 }
 
-// removeForMigrate authorizes the removal with this run's own backup and removes the old VM.
+// removeForMigrate authorizes the removal with this run's own backup and removes the old VM. The
+// authorization is written once the unit is disabled and the VM stopped: from then on nothing
+// starts the old VM again (Start refuses, boot does not), so the backup stays the agent's last
+// state and a later run goes on with the removal instead of backing up a VM that may be half
+// removed.
 func (r *recreation) removeForMigrate(ctx context.Context) error {
-	if !r.snapshotFresh {
-		return Failure{"removal", "snapshot_not_from_this_run"}
-	}
 	if err := r.o.Secrets.Sources(); err != nil {
 		return Failure{"removal", "secret_" + err.Error()}
 	}
-	// This run's backup proved no gateway runs inside, before and after its export; the unit
-	// still being down shows the unit started none since.
-	if r.mainPID() != "0" {
-		return Failure{"removal", "gateway_not_stopped"}
+	if !r.authorized() {
+		if !r.snapshotFresh {
+			return Failure{"removal", "snapshot_not_from_this_run"}
+		}
+		// This run's backup proved no gateway runs inside, before and after its export; the
+		// gateway's service still having no process shows nothing started one since.
+		if err := r.guestStopped(ctx, "removal"); err != nil {
+			return err
+		}
+		if err := r.systemctl("disable", "--now", r.Unit()); err != nil {
+			return r.orInterrupted(ctx, Failure{"removal", "vm_unit_stop_failed"})
+		}
+		if err := r.waitGone(ctx, false); err != nil {
+			return err
+		}
+		if err := r.sameVM(ctx, r.pre.OldID, "removal"); err != nil {
+			return err
+		}
+		// From here on the archives are the agent's only state: they must survive a power loss.
+		for _, name := range []string{"state.zip", "workspace.tar.zst"} {
+			if err := synced(r.t.file(name)); err != nil {
+				return Failure{"removal", "archives_not_written_to_disk"}
+			}
+		}
+		if err := writeReceipt(r.t.file("removal-authorized.json"), map[string]any{"authorized_at": now(),
+			"old_id": r.pre.OldID, "backup_sha256": r.backupSHA}); err != nil {
+			return err
+		}
 	}
-	// The image the old VM runs, removed once its replacement runs (removeReplaced).
-	if err := writeReceipt(r.t.file("removal-authorized.json"), map[string]any{"authorized_at": now(),
-		"old_id": r.pre.OldID, "backup_sha256": r.backupSHA, "old_image": r.image(ctx, r.Name)}); err != nil {
-		return err
-	}
-	if err := r.sameVM(ctx, r.pre.OldID, "removal"); err != nil {
-		return err
-	}
-	if _, err := r.Runner.Output(ctx, sbx.Call{Args: []string{"rm", r.Name, "--force"}, Timeout: 300 * time.Second}); err != nil {
-		return Failure{"removal", "removal_failed"}
-	}
-	r.releaseHolder()
-	if err := r.waitGone(ctx, true); err != nil {
-		return err
-	}
-	return writeReceipt(r.t.file("removed.json"), map[string]any{"old_id": r.pre.OldID, "backup_sha256": r.backupSHA,
-		"removed_at": now()})
+	return r.removeOld(ctx)
 }
 
-// createForMigrate creates the new VM only after this backup's removal was authorized and proven.
+// createForMigrate creates the new VM once the old one's removal is proven.
 func (r *recreation) createForMigrate(ctx context.Context) error {
-	if guard.Suspended(r.Paths, r.Name) {
-		return Failure{"creation", "suspended_by_a_phase_record"}
-	}
-	var authorized, removed struct {
-		OldID     string `json:"old_id"`
-		BackupSHA string `json:"backup_sha256"`
-		RemovedAt string `json:"removed_at"`
-	}
-	if !readReceipt(r.t.file("removal-authorized.json"), &authorized) || authorized.OldID != r.pre.OldID ||
-		authorized.BackupSHA != r.backupSHA {
-		return Failure{"creation", "removal_not_authorized"}
-	}
-	if !readReceipt(r.t.file("removed.json"), &removed) || removed.OldID != r.pre.OldID ||
-		removed.BackupSHA != r.backupSHA || removed.RemovedAt == "" {
-		return Failure{"creation", "removal_receipt_missing"}
-	}
-	if r.t.has("cutover.json") || r.t.has("activation-attempted.json") {
-		return Failure{"creation", "new_sandbox_missing_after_creation"}
-	}
-	records, err := r.Runner.Inventory(ctx)
-	if err != nil {
-		return Failure{"creation", "inventory_unreadable"}
-	}
-	if _, exists := records[r.Name]; exists || !guard.VMGone(r.Paths, r.Name) {
-		return Failure{"creation", "unexpected_sandbox"}
+	if err := r.vacant(ctx); err != nil {
+		return err
 	}
 	return r.provision(ctx, "creation")
 }
 
-// restoreState checks the new VM, brings its Hermes up to the preserved commit, restores the
-// state and workspace, wires the secrets and Slack, and starts the gateway.
+// moving: a move of this agent removed, or is removing, the VM that held its state, which is in
+// the move's backup until the new VM's first start.
+func (a *Agent) moving() bool {
+	t := transaction{current: filepath.Join(a.stateRoot(), a.Name, "current")}
+	return t.has("removal-authorized.json") && !t.has("activation-attempted.json")
+}
+
+// restoreState hands the new VM to its unit, checks it, brings its Hermes up to the preserved
+// commit, restores the state and workspace, sets up Slack, and starts the gateway.
 func (r *recreation) restoreState(ctx context.Context) error {
 	var cutover struct {
 		NewID string `json:"new_id"`
@@ -734,15 +710,16 @@ func (r *recreation) restoreState(ctx context.Context) error {
 	if err := r.sameVM(ctx, cutover.NewID, "restore"); err != nil {
 		return err
 	}
-	if r.stopHolder == nil {
-		if err := r.hold(ctx); err != nil {
-			return err
-		}
+	if err := r.adopt(ctx, "restore"); err != nil {
+		return err
 	}
-	// No gateway may run while state is restored: the unit is down, and every restore job
-	// (fresh, align, restore, slack) refuses a running gateway inside the VM itself.
-	if r.mainPID() != "0" {
-		return Failure{"restore", "gateway_not_stopped"}
+	if err := r.scope(ctx); err != nil {
+		return err
+	}
+	// No gateway may run while state is restored: its service is not started yet, and every
+	// restore job (fresh, align, restore, slack) refuses a running gateway itself.
+	if !r.gatewayStopped(ctx) {
+		return r.orInterrupted(ctx, Failure{"restore", "gateway_not_stopped"})
 	}
 	// Once per new VM, before anything is restored into it: it holds nothing, mounts no host
 	// folder and matches its declared CPUs, memory and disks. A retry after a partial restore
@@ -754,7 +731,7 @@ func (r *recreation) restoreState(ctx context.Context) error {
 		r.note("Checking the new VM is empty and matches its declared size")
 		k := r.o.Kit
 		request, _ := json.Marshal(map[string]any{"cpus": k.CPUs, "memory_gib": k.MemoryGiB, "config_sha256": k.ConfigSHA,
-			"root_gib": k.RootGiB, "docker_gib": k.DockerGiB})
+			"root_gib": k.RootGiB, "docker_gib": k.DockerGiB, "runtime_mounts": []string{runtimeMount}})
 		if err := r.guestJob(ctx, "restore", 5*time.Minute, request, "fresh"); err != nil {
 			return err
 		}
@@ -779,15 +756,11 @@ func (r *recreation) restoreState(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, err = r.Runner.Output(ctx, sbx.Call{Args: []string{"exec", "-i", r.Name, "sh", "-c", workspaceRestore},
-		Stdin: workspace, Timeout: 30 * time.Minute})
+	_, err = r.Runner.Exec(ctx, msb.Guest{Name: r.Name, Command: []string{"sh", "-c", workspaceRestore}},
+		msb.Call{Stdin: workspace, Timeout: 30 * time.Minute})
 	workspace.Close()
 	if err != nil {
 		return Failure{"restore", "workspace_restore_failed"}
-	}
-	r.note("Wiring the secrets")
-	if err := r.o.Secrets.WireNew(ctx); err != nil {
-		return Failure{"restore", err.Error()}
 	}
 	if r.o.Kit.Slack != nil {
 		r.note("Setting up Slack and checking its permission boundary")
@@ -800,15 +773,14 @@ func (r *recreation) restoreState(ctx context.Context) error {
 		return err
 	}
 	if err := r.systemctl("enable", r.Unit()); err != nil {
-		return Failure{"restore", "gateway_enable_failed"}
+		return Failure{"restore", "vm_unit_enable_failed"}
 	}
-	if err := r.systemctl("start", r.Unit()); err != nil {
-		return Failure{"restore", "gateway_start_failed"}
+	if err := r.gatewayStart(ctx); err != nil {
+		return r.orInterrupted(ctx, Failure{"restore", "gateway_start_failed"})
 	}
 	if err := r.ready(ctx, cutover.NewID); err != nil {
 		return err
 	}
-	r.releaseHolder()
 	var full map[string]any
 	readReceipt(r.t.file("cutover.json"), &full)
 	full["state"], full["activated_at"] = "active", now()
@@ -842,9 +814,12 @@ func (r *recreation) liveCurrent() bool {
 	var cutover struct {
 		NewID string `json:"new_id"`
 	}
-	return readReceipt(r.t.file("live.json"), &live) && readReceipt(r.t.file("cutover.json"), &cutover) &&
-		r.active() && live.Schema == liveSchema && live.Status == "passed" && live.ExitStatus == 0 &&
-		live.Route == "selftest" && live.NewID == cutover.NewID && live.GatewaySignature == r.signature()
+	if !readReceipt(r.t.file("live.json"), &live) || !readReceipt(r.t.file("cutover.json"), &cutover) {
+		return false
+	}
+	g, err := r.gateway(context.Background())
+	return err == nil && g.Active && live.Schema == liveSchema && live.Status == "passed" && live.ExitStatus == 0 &&
+		live.Route == "selftest" && live.NewID == cutover.NewID && live.GatewaySignature == g.signature()
 }
 
 // moveCheck proves the moved agent works: one model turn through its own Hermes and provider in
@@ -859,8 +834,12 @@ func (r *recreation) moveCheck(ctx context.Context) error {
 	if _, err := os.Stat(path); err == nil {
 		os.Rename(path, fmt.Sprintf("%s.%d", path, time.Now().UnixNano()))
 	}
+	before, err := r.gateway(ctx)
+	if err != nil || !before.Active {
+		return r.orInterrupted(ctx, Failure{"check", "gateway_not_active"})
+	}
 	live := liveReceipt{Schema: liveSchema, Status: "failed", ExitStatus: 1, Route: "selftest", Step: "turn",
-		FailureClass: "interrupted", NewID: cutover.NewID, GatewaySignature: r.signature()}
+		FailureClass: "interrupted", NewID: cutover.NewID, GatewaySignature: before.signature()}
 	fail := func(class string) error {
 		live.FailureClass = class
 		writeReceipt(path, live)
@@ -880,46 +859,50 @@ func (r *recreation) moveCheck(ctx context.Context) error {
 		}
 		return fail(class)
 	}
-	if r.signature() != live.GatewaySignature || r.sameVM(ctx, cutover.NewID, "check") != nil {
+	if after, err := r.gateway(ctx); err != nil || after.signature() != live.GatewaySignature || r.sameVM(ctx, cutover.NewID, "check") != nil {
 		return fail("gateway_or_vm_changed")
 	}
 	live.Status, live.ExitStatus, live.Step, live.FailureClass = "passed", 0, "complete", "none"
 	return writeReceipt(path, live)
 }
 
-// finishMigrate runs on every exit: it stops the holder and, when the run failed while the
-// original VM still exists with its gateway stopped, sets the attempt aside and starts the
-// original gateway again if this run stopped it while it was up; it restores the collector
-// timer.
+// finishMigrate runs on every exit: when the run failed while the original VM still exists
+// with its gateway stopped, it sets the attempt aside and puts the agent back as this run found
+// it (its gateway started again, or its VM stopped again); it restores the collector timer.
 func (r *recreation) finishMigrate(err *error) {
-	r.releaseHolder()
 	// Once removal was authorized the old VM may be going: never restart it or move the
-	// attempt aside here; the next run resumes from current/ (its preflight sets the attempt
-	// aside, archives kept, only if the old VM is still listed).
-	if *err != nil && r.gatewayStopped && r.pre.OldID != "" && !r.t.has("removal-authorized.json") {
-		lister := r.Runner
-		lister.Detached = true
-		records, listErr := lister.Inventory(context.Background())
-		old := records[r.Name]
-		if listErr == nil && old.ID == r.pre.OldID && (old.Status == "running" || old.Status == "stopped") {
-			// The copy is taken after setAside, which moves the log out of current/.
-			if aside := r.setAside(); aside == nil && !r.gatewayWasUp {
-				r.Printer.Print("recovery", progress.Info, "The attempt was set aside; the agent was stopped before the resize and stays stopped")
-			} else if aside == nil && !guard.Suspended(r.Paths, r.Name) {
-				quiet := *r.Agent
-				quiet.Runner.Detached = true
-				r.quietCancel()
-				if quiet.systemctl("start", r.Unit()) == nil {
-					r.Printer.Print("recovery", progress.Info, "The old gateway is running again; nothing was removed")
-				}
-			} else {
+	// attempt aside here; the next run resumes from current/.
+	if *err != nil && r.pre.OldID != "" && !r.t.has("removal-authorized.json") {
+		quiet := *r.Agent
+		quiet.Runner.Detached = true
+		records, listErr := quiet.Runner.Inventory(context.Background())
+		if listErr == nil && records[r.Name].ID == r.pre.OldID {
+			aside := r.setAside()
+			// setAside moved the log out of current/: a call that still logged there would
+			// make that folder again, and the attempt would look open.
+			quiet.Runner.Log = r.Runner.Log
+			switch {
+			case aside != nil && !r.stoppedGateway:
+				r.Printer.Print("recovery", progress.Info, "The attempt could not be set aside")
+			case !r.stoppedGateway: // the agent was never touched
+			case aside != nil:
 				r.Printer.Print("recovery", progress.Info, "The attempt could not be set aside; the old gateway stays stopped")
+			case !r.gatewayWasUp:
+				quiet.systemctl("stop", r.Unit())
+				r.Printer.Print("recovery", progress.Info, "The attempt was set aside; the agent was stopped before and is stopped again")
+			default:
+				r.quietCancel()
+				if quiet.adopt(context.Background(), "recovery") == nil && quiet.systemctl("enable", r.Unit()) == nil && quiet.gatewayStart(context.Background()) == nil {
+					r.Printer.Print("recovery", progress.Info, "The old gateway is running again; nothing was removed")
+				} else {
+					r.Printer.Print("recovery", progress.Failed, "The old gateway could not be started again. Run: troupe start "+r.Name)
+				}
 			}
 		}
 	}
 	if *err != nil && r.paused {
 		if restoreErr := r.restoreCollector(); restoreErr != nil {
-			r.Printer.Print("recovery", progress.Info, "Starting the collector timer again is pending: the next troupe resize or reset does it")
+			r.Printer.Print("recovery", progress.Info, "Starting the collector timer again is pending: the next troupe "+r.label+" does it")
 		}
 	}
 }

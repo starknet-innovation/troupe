@@ -5,9 +5,10 @@ gateway running yet, an empty workspace, no sessions, memories or database recor
 backup but the seeded config's, empty Docker storage, the declared CPUs and memory, and the
 declared disks and mounts (storage.py, also the storage job). Reads request.json:
 
-    {"cpus": 8, "memory_gib": 12, "config_sha256": "...", "root_gib": 200, "docker_gib": 50}
+    {"cpus": 8, "memory_gib": 12, "config_sha256": "...", "root_gib": 200, "docker_gib": 50,
+     "runtime_mounts": ["/.msb"]}
 
-and, on microsandbox, "runtime_mounts": the VM runtime's own host mounts (storage.py).
+runtime_mounts are the VM runtime's own host mounts (storage.py).
 
 Prints {"status": "passed"} or {"status": "failed", "class": ...}.
 """
@@ -39,10 +40,10 @@ def require(value, reason):
 def check(request, home=HOME, workspace=WORKSPACE, meminfo=Path('/proc/meminfo'), docker=None):
     from gateway.status import get_running_pid
     require(get_running_pid() is None, 'gateway_started_before_initialization')
-    require(os.cpu_count() == request['cpus'], 'cpu_count_mismatch')
-    total = next(int(line.split()[1]) for line in meminfo.read_text().splitlines() if line.startswith('MemTotal:'))
-    declared = request['memory_gib'] * 1024 * 1024  # KiB
-    require(declared * 0.95 <= total <= declared, 'memory_mismatch')
+    try:
+        storage.compute(request['cpus'], request['memory_gib'], meminfo)
+    except AssertionError as error:
+        raise Failure(str(error).rpartition('class=')[2]) from None
     workspace.mkdir(mode=0o700, exist_ok=True)
     require(not any(workspace.iterdir()), 'workspace_not_empty')
     for name in ('state.db', 'shared-state.db', 'kanban.db'):

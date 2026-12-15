@@ -1,7 +1,7 @@
 {
   "display_information": {
     "name": "AGENT",
-    "description": "A Hermes agent in its own Docker Sandbox."
+    "description": "A Hermes agent in its own microVM."
   },
   "features": {
     "bot_user": {

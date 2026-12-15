@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -90,7 +91,7 @@ class Dispatch(unittest.TestCase):
         self.assertIn('selftest', result.stderr)
 
     def test_job_usage_error(self):
-        self.assertEqual(self.run_guest('storage', '1').returncode, 2)
+        self.assertEqual(self.run_guest('disk', '1').returncode, 2)
 
     def test_a_dev_job_runs_only_where_its_module_is_shipped(self):
         # A name without a module is unknown.
@@ -116,31 +117,39 @@ class Disk(unittest.TestCase):
 
 
 class Storage(unittest.TestCase):
-    def main(self, check):
-        original = storage.check
-        storage.check = check
+    def main(self, check, **request):
+        request = {'cpus': os.cpu_count(), 'memory_gib': 12, 'root_gib': 200, 'docker_gib': 0,
+                   'runtime_mounts': ['/.msb'], **request}
+        meminfo = Path(tempfile.mkdtemp()) / 'meminfo'
+        self.addCleanup(__import__('shutil').rmtree, meminfo.parent)
+        meminfo.write_text('MemTotal:       12000000 kB\n')
+        compute = storage.compute
         out = io.StringIO()
-        try:
-            with contextlib.redirect_stdout(out):
-                code = storage.main(['200', '0', '-'])
-        finally:
-            storage.check = original
+        with mock.patch.object(storage, 'check', check), \
+                mock.patch.object(storage, 'compute', lambda cpus, memory: compute(cpus, memory, meminfo)), \
+                contextlib.redirect_stdout(out):
+            code = storage.main([], request)
         return code, json.loads(out.getvalue())
 
     def test_failure_prints_only_the_class(self):
-        def check(*_):
+        def check(*_, **__):
             raise AssertionError('step=storage class=device_capacity_mismatch')
         code, result = self.main(check)
         self.assertEqual(code, 1)
         self.assertEqual(result, {'step': 'storage', 'status': 'failed', 'class': 'device_capacity_mismatch'})
 
-    def test_pass_prints_the_result_and_maps_no_workspace(self):
+    def test_pass_checks_the_disks_with_the_runtime_mounts(self):
         seen = []
-        def check(root, docker, workspace):
-            seen.append((root, docker, workspace))
+        def check(root, docker, runtime_mounts=()):
+            seen.append((root, docker, runtime_mounts))
             return {'step': 'storage', 'status': 'passed'}
         code, result = self.main(check)
-        self.assertEqual((code, result['status'], seen), (0, 'passed', [(200, 0, '')]))
+        self.assertEqual((code, result['status'], seen), (0, 'passed', [(200, 0, ('/.msb',))]))
+
+    def test_the_cpus_and_memory_are_checked_too(self):
+        passed = lambda *_, **__: {'step': 'storage', 'status': 'passed'}
+        self.assertEqual(self.main(passed, cpus=999), (1, {'step': 'storage', 'status': 'failed', 'class': 'cpu_count_mismatch'}))
+        self.assertEqual(self.main(passed, memory_gib=64), (1, {'step': 'storage', 'status': 'failed', 'class': 'memory_mismatch'}))
 
 
 class Drain(unittest.TestCase):
@@ -319,8 +328,8 @@ class SlackApiError(Exception):
 
 class Slack(unittest.TestCase):
     request = {'home': {'scope_id': 'T1'}, 'scopes': ['chat:write', 'im:history'],
-               'boundary': {'public': 'C0PUB', 'private': 'C0PRIV'},
-               'tokens': {'SLACK_BOT_TOKEN': 'sbx-cs-ada-slack-bot', 'SLACK_APP_TOKEN': 'sbx-cs-ada-slack-app'}}
+               'boundary': {'public': 'C0PUB', 'private': 'C0PRIV'}}
+    environ = {'SLACK_BOT_TOKEN': '$MSB_SLACK_BOT_TOKEN', 'SLACK_APP_TOKEN': '$MSB_SLACK_APP_TOKEN'}
 
     def client(self, scopes='chat:write,im:history', refuse='not_in_channel', missing='missing_scope'):
         client = mock.Mock()
@@ -356,7 +365,8 @@ class Slack(unittest.TestCase):
         status = types.ModuleType('gateway.status')
         status.get_running_pid = lambda: None
         uploads = types.SimpleNamespace(post=mock.Mock(return_value=mock.Mock(raise_for_status=mock.Mock())))
-        with mock.patch.dict(sys.modules, {'gateway': types.ModuleType('gateway'), 'gateway.status': status, 'requests': uploads}):
+        with mock.patch.dict(sys.modules, {'gateway': types.ModuleType('gateway'), 'gateway.status': status, 'requests': uploads}), \
+                mock.patch.dict(os.environ, self.environ):
             return slack.setup(request or self.request, client, home, probes=probes)
 
     def test_a_move_checks_the_vm_not_the_app(self):
@@ -368,9 +378,9 @@ class Slack(unittest.TestCase):
         for name in ('users_list', 'conversations_list', 'conversations_open', 'chat_postMessage', 'files_list'):
             getattr(client, name).assert_not_called()
         # It still rewrites .env, authenticates both tokens and holds the workspace.
-        self.assertIn('SLACK_BOT_TOKEN=sbx-cs-ada-slack-bot', (home / '.env').read_text())
+        self.assertIn('SLACK_ALLOW_BOTS=none', (home / '.env').read_text())
         client.auth_test.assert_called_once()
-        client.apps_connections_open.assert_called_once()
+        client.apps_connections_open.assert_called_once_with(app_token='$MSB_SLACK_APP_TOKEN')
         with self.assertRaisesRegex(slack.Failure, 'slack_workspace_or_bot_mismatch'):
             self.setup(self.client(), self.home(), self.published(scope_id='T9'), probes=False)
 
@@ -431,13 +441,18 @@ class Slack(unittest.TestCase):
         with self.assertRaisesRegex(slack.Failure, 'slack_workspace_unknown'):
             slack.probe(self.client(), self.published(scope_id=''))
 
-    def test_setup_writes_the_placeholders_and_keeps_the_rest(self):
+    def test_setup_writes_no_token_and_keeps_the_rest(self):
+        # The seeded .env held a token line: setup removes it, and writes none.
         home = self.home()
         self.setup(self.client(), home)
         env = (home / '.env').read_text()
         self.assertEqual(env, 'SLACK_MANAGER=U0ONE\nSLACK_HOME_CHANNEL=U0ONE\nSLACK_ALLOWED_USERS=U0ONE\nOTHER=kept\n'
-                              'SLACK_ALLOW_BOTS=none\n'
-                              'SLACK_APP_TOKEN=sbx-cs-ada-slack-app\nSLACK_BOT_TOKEN=sbx-cs-ada-slack-bot\n')
+                              'SLACK_ALLOW_BOTS=none\n')
+
+    def test_the_tokens_come_from_the_environment(self):
+        self.assertEqual(slack.tokens(self.environ), self.environ)
+        with self.assertRaisesRegex(slack.Failure, 'slack_tokens_not_declared'):
+            slack.tokens({'SLACK_BOT_TOKEN': '$MSB_SLACK_BOT_TOKEN'})
 
     def test_each_boundary_failure_stops_setup(self):
         for client, platforms, reason in (

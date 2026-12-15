@@ -13,37 +13,20 @@ import (
 	"time"
 
 	"github.com/starknet-innovation/troupe/internal/progress"
-	"github.com/starknet-innovation/troupe/internal/sbx"
 )
 
 // updateHost is a kits folder (no version control), a live agent home with troupe's receipts,
-// and an sbx that runs the real guest job locally against that home, with stand-ins for
+// and a machine whose msb runs the real guest job locally against that home, with stand-ins for
 // Hermes's gateway and cron modules.
 type updateHost struct {
-	t                *testing.T
-	dir, repo, live  string
+	*machine
+	repo, live       string
 	base, kit        string
 	agent            *Agent
 	seeds            Seeds
 	out, err         bytes.Buffer
 	confirmed, asked int
 }
-
-const fakeGuestSbx = `#!/bin/sh
-d=$(dirname "$0")/..
-case "$1" in
-  ls) cat "$d/inventory.json" ;;
-  exec)
-    shift; [ "$1" = -i ] && shift; [ "$1" = --workdir ] && shift 2; shift
-    # sh -c SCRIPT sh PYTHON HERMES JOB ARGS...: run the job with a stand-in Hermes folder whose
-    # package manager names this host's python3.
-    script=$3; shift 6; hermes=$d/hermes
-    if [ -n "$TROUPE_TEST_REFUSE_SIGNAL" ] && [ "$1 $2" = "update signal" ]; then
-      cat > /dev/null; echo '{"status": "failed", "class": "gateway_pid_changed"}'; exit 1
-    fi
-    exec sh -c "$script" sh "$(command -v python3)" "$hermes" "$@" ;;
-esac
-`
 
 // The gateway and cron modules the guest job imports, reading their answers from files.
 const stubStatus = `import json, os
@@ -67,12 +50,13 @@ func newUpdateHost(t *testing.T) *updateHost {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Fatal("these tests run the guest job on the developer machine's python3")
 	}
-	dir := t.TempDir()
-	h := &updateHost{t: t, dir: dir, repo: filepath.Join(dir, "kits"), live: filepath.Join(dir, "live", ".hermes")}
+	m := newMachine(t)
+	dir := m.dir
+	h := &updateHost{machine: m, repo: filepath.Join(dir, "kits"), live: filepath.Join(dir, "live", ".hermes")}
 	h.base, h.kit = filepath.Join(h.repo, "base"), filepath.Join(h.repo, "ada")
 	stubs := filepath.Join(dir, "stubs")
 	for name, text := range map[string]string{
-		"bin/sbx": fakeGuestSbx, "inventory.json": `[{"name":"ada","status":"running"}]`,
+		"real-jobs":                 "",
 		"stubs/gateway/__init__.py": "", "stubs/gateway/status.py": stubStatus,
 		"stubs/gateway/drain_control.py": "", "stubs/cron/__init__.py": "", "stubs/cron/executions.py": stubExecutions,
 		"stubs/pid": "", "stubs/runtime.json": "{}", "stubs/executions.json": "[]", "stubs/statuses.json": "{}",
@@ -81,11 +65,9 @@ func newUpdateHost(t *testing.T) *updateHost {
 	} {
 		h.writeAt(filepath.Join(dir, name), text)
 	}
-	os.Chmod(filepath.Join(dir, "bin/sbx"), 0o755)
-	t.Setenv("TROUPE_TEST_HERMES_HOME", h.live)
 	t.Setenv("TROUPE_TEST_STUBS", stubs)
-	t.Setenv("PYTHONPATH", stubs)
-	t.Setenv("HOME", filepath.Join(dir, "home"))
+	// The jobs run as if inside the VM: these are its variables, which no msb call passes on.
+	m.write("test-env", fmt.Sprintf("export TROUPE_TEST_HERMES_HOME='%s' TROUPE_TEST_STUBS='%s' PYTHONPATH='%s'\n", h.live, stubs, stubs))
 	os.MkdirAll(h.live, 0o700)
 
 	h.seed("base", "skills/review/SKILL.md", "---\nname: review\ndescription: Review PRs.\n---\nRead the diff.\n")
@@ -93,12 +75,11 @@ func newUpdateHost(t *testing.T) *updateHost {
 	h.seed("base", "scripts/watch.py", "print('v1')\n")
 	h.seed("ada", "SOUL.md", "You are Ada.\n")
 
-	noProbe := func(context.Context) error { return nil }
 	clock := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	h.agent = &Agent{
-		Name: "ada", Command: "update", Probe: noProbe,
+		Name: "ada", Command: "update",
 		Printer: &progress.Printer{Agent: "Ada", Out: &h.out, Err: &h.err, Now: func() time.Time { return clock }},
-		Runner:  sbx.Runner{Binary: filepath.Join(dir, "bin/sbx"), Log: filepath.Join(dir, "native.log"), Probe: noProbe},
+		Runner:  h.runner(),
 		Timing:  DefaultTiming(),
 	}
 	h.seeds = Seeds{Kits: []string{h.base, h.kit}}
@@ -356,7 +337,6 @@ func TestConfirmationDryRunAndYes(t *testing.T) {
 	h.seed("base", "scripts/watch.py", "print('v2')\n")
 	os.MkdirAll(h.agent.Paths.Pairs, 0o700)
 	h.agent.Paths.Pairs = filepath.Join(h.dir, "pairs")
-	fakeSystemctlActive(t, h.dir)
 	ctx := context.Background()
 
 	if err := h.agent.Update(ctx, h.seeds, Scripts, UpdateOptions{}); !strings.HasPrefix(failureClass(err), "no_terminal_to_confirm") {
@@ -390,15 +370,6 @@ func TestConfirmationDryRunAndYes(t *testing.T) {
 	}
 }
 
-// fakeSystemctlActive puts a systemctl on PATH that reports every unit active.
-func fakeSystemctlActive(t *testing.T, dir string) {
-	t.Helper()
-	bin := filepath.Join(dir, "sysbin")
-	os.MkdirAll(bin, 0o755)
-	os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\n[ \"$1\" = is-active ] && echo active\n"), 0o755)
-	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-}
-
 // Paths in the guest's answer come from the agent's VM and are never trusted.
 func TestUntrustedGuestPathsAreRefused(t *testing.T) {
 	items := []item{{root: "skills/review"}, {root: "scripts/watch.py"}}
@@ -427,7 +398,7 @@ func TestUntrustedGuestPathsAreRefused(t *testing.T) {
 }
 
 // An update installs exactly what a recreate would: the composed seed folders, bytecode
-// skipped, and a path two kits provide refused.
+// skipped, and a path both the kit and the agent provide refused.
 func TestUpdateInstallsWhatARecreateComposes(t *testing.T) {
 	h := newUpdateHost(t)
 	h.installAll()
@@ -440,8 +411,8 @@ func TestUpdateInstallsWhatARecreateComposes(t *testing.T) {
 		t.Fatalf("a new seed file: %s", got)
 	}
 	h.seed("ada", "scripts/watch.py", "print('ada')\n")
-	if _, err := h.agent.PlanUpdate(context.Background(), h.seeds, Scripts); err == nil || !strings.Contains(err.Error(), "two kits") {
-		t.Fatalf("a path from two kits: %v", err)
+	if _, err := h.agent.PlanUpdate(context.Background(), h.seeds, Scripts); err == nil || !strings.Contains(err.Error(), "provided by both the kit and the agent") {
+		t.Fatalf("a path from the kit and the agent: %v", err)
 	}
 }
 
@@ -451,7 +422,7 @@ func TestUpdateRunsWithoutGit(t *testing.T) {
 	h.installAll()
 	bin := filepath.Join(h.dir, "nogit")
 	os.MkdirAll(bin, 0o755)
-	for _, tool := range []string{"sh", "dirname", "cat", "mktemp", "rm", "tar", "python3"} {
+	for _, tool := range []string{"sh", "dirname", "cat", "mktemp", "rm", "tar", "python3", "awk", "tr"} {
 		path, err := exec.LookPath(tool)
 		if err != nil {
 			t.Fatal(err)
@@ -503,8 +474,8 @@ func TestGuestWordsCannotCarryControlCodes(t *testing.T) {
 	h := newUpdateHost(t)
 	h.installAll()
 	h.seed("base", "scripts/watch.py", "print('v2')\n")
-	h.writeAt(filepath.Join(h.dir, "bin/sbx"), strings.Replace(fakeGuestSbx, "    exec sh -c \"$script\" sh \"$(command -v python3)\" \"$hermes\" \"$@\" ;;",
-		"    if [ \"$1 $2\" = \"update install\" ]; then cat >/dev/null; printf '{\"status\": \"failed\", \"class\": \"\\u001b[2Jowned\", \"restored\": true}\\n'; exit 1; fi\n    exec sh -c \"$script\" sh \"$(command -v python3)\" \"$hermes\" \"$@\" ;;", 1))
+	h.write("answer-update-install", `{"status": "failed", "class": "\u001b[2Jowned", "restored": true}`+"\n")
+	h.write("exit-update-install", "1")
 	err := h.agent.applyPlan(context.Background(), h.plan(Scripts))
 	h.agent.Report(err)
 	if strings.Contains(h.out.String()+h.err.String(), "\x1b") || !strings.Contains(failureClass(err), "install_failed unknown") {
@@ -556,7 +527,6 @@ func TestApplySeedsMakesTheSeedsMatchTheNewKit(t *testing.T) {
 	h.installAll()
 	h.agent.Paths.Pairs = filepath.Join(h.dir, "pairs")
 	os.MkdirAll(h.agent.Paths.Pairs, 0o700)
-	fakeSystemctlActive(t, h.dir)
 	h.liveFile("skills/review/references/style.md", "Short sentences. Agent's own note.\n")
 	h.seed("base", "skills/review/references/style.md", "Short, plain sentences.\n")
 	h.seed("base", "scripts/watch.py", "print('v2')\n")

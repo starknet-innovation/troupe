@@ -1,4 +1,4 @@
-// Command troupe manages a troupe of Hermes agents, each in its own Docker Sandbox.
+// Command troupe manages a troupe of Hermes agents, each in its own microVM.
 package main
 
 import (

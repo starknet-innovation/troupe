@@ -12,21 +12,20 @@ import (
 )
 
 var agentsHelp = help.Render(help.Command{
-	Summary: "List the agents in the kits root and show their kits and seeds.",
+	Summary: "List the agents and show their kits and seeds.",
 	Usage: []string{"agents list [flags]", "agents show AGENT [flags]", "agents slack-manifest AGENT",
 		"agents materialize AGENT DIR"},
 	Commands: []help.Row{
 		{Name: "list", Desc: "The agents, one per line."},
-		{Name: "show AGENT", Desc: "The agent's base kit, kit folders and native secrets."},
-		{Name: "slack-manifest AGENT", Desc: "The base kit's Slack app manifest named after the agent."},
+		{Name: "show AGENT", Desc: "The agent's kit, its folders and the services it has keys for."},
+		{Name: "slack-manifest AGENT", Desc: "The kit's Slack app manifest named after the agent."},
 		{Name: "materialize AGENT DIR", Desc: "Write the agent's composed seed home (~/.hermes) into DIR."},
 	},
 	Args: []help.Arg{
-		{Name: "AGENT", Desc: "An agent in the kits root."},
+		{Name: "AGENT", Desc: "An agent troupe created."},
 		{Name: "DIR", Desc: "The folder to write into."},
 	},
 	Flags: []help.Flag{{Name: "json", Desc: "Print JSON.", Default: "text", Only: "list and show"}},
-	Notes: []string{"A Lab (named NAME-lab) is never an agent."},
 })
 
 func agents(e env, args []string) int {
@@ -47,10 +46,7 @@ func agents(e env, args []string) int {
 	if !ok {
 		return code
 	}
-	reg, _, err := e.registry()
-	if err != nil {
-		return fail(e, err)
-	}
+	reg := e.registry()
 	switch {
 	case action == "list" && len(rest) == 0:
 		names, err := reg.Names()
@@ -65,19 +61,18 @@ func agents(e env, args []string) int {
 		}
 		return 0
 	case action == "show" && len(rest) == 1:
-		kits, err := reg.Kits(rest[0])
+		rec, err := reg.Record(rest[0])
 		if err != nil {
 			return fail(e, err)
 		}
-		secrets, err := reg.Secrets(rest[0])
-		if err != nil {
-			return fail(e, err)
-		}
+		base, _ := reg.Base(rest[0])
+		folder, _ := reg.Folder(rest[0])
+		services := append([]string{}, rec.Services...)
 		if asJSON {
-			return printJSON(e, map[string]any{"name": rest[0], "base": kits[0], "kits": kits, "secrets": secrets})
+			return printJSON(e, map[string]any{"name": rest[0], "kit": rec.Reference, "base": base, "folder": folder, "services": services})
 		}
-		fmt.Fprintf(e.out, "name: %s\nbase: %s\nkits: %s\nsecrets: %s\n",
-			rest[0], kits[0], strings.Join(kits, ", "), strings.Join(secrets, " "))
+		fmt.Fprintf(e.out, "name: %s\nkit: %s\nbase: %s\nfolder: %s\nservices: %s\n",
+			rest[0], rec.Reference, base, folder, strings.Join(services, " "))
 		return 0
 	case action == "slack-manifest" && len(rest) == 1:
 		manifest, err := slackManifestFor(reg, rest[0])
@@ -104,15 +99,11 @@ func printJSON(e env, value any) int {
 	return 0
 }
 
-// slackManifestFor is the agent's Slack app manifest, named as people see it: a published agent's
-// display name, else its ID capitalized.
+// slackManifestFor is the agent's Slack app manifest, named as people see it.
 func slackManifestFor(reg registry.Registry, name string) ([]byte, error) {
 	base, err := reg.Base(name)
 	if err != nil {
 		return nil, err
 	}
-	if registry.IsPublished(base) {
-		return registry.SlackManifestIn(base, displayName(reg, name))
-	}
-	return reg.SlackManifest(name)
+	return registry.SlackManifestIn(base, displayName(reg, name))
 }

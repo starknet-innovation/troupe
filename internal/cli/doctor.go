@@ -1,21 +1,14 @@
 package cli
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
-	"time"
 
-	"github.com/starknet-innovation/troupe/internal/agent"
 	"github.com/starknet-innovation/troupe/internal/doctor"
-	"github.com/starknet-innovation/troupe/internal/guard"
 	"github.com/starknet-innovation/troupe/internal/help"
 	"github.com/starknet-innovation/troupe/internal/progress"
-	"github.com/starknet-innovation/troupe/internal/sbx"
 )
 
 var doctorHelp = help.Render(help.Command{
@@ -24,14 +17,15 @@ var doctorHelp = help.Render(help.Command{
 	Notes: []string{
 		"Fails without the hardware: an x86_64 CPU and KVM. Room for an agent is create's to check, against its kit's sizes.",
 		"Says how keys are kept: sealed by a TPM 2.0, else the host key only (systemd-creds, systemd 256+), else plain files.",
-		"Asks for your action on software: systemd, Docker buildx, sbx 0.48+, sbx signed in to Docker (sbx login), sudo, troupe's units.",
+		"Asks for your action on software: systemd, Docker buildx, microsandbox (msb), sudo, troupe's unit.",
+		"Whether msb leaves TLS alone for hosts no key is for is checked at create, in the new VM: nothing shows it without one.",
 		"Exit 1 on any failure. create runs the same checks first.",
 	},
 })
 
 // machineCheck runs the doctor's checks on this machine; tests replace it.
 var machineCheck = func() []doctor.Line {
-	return doctor.Check(doctor.Default(unitsCurrent))
+	return doctor.Check(doctor.Default(unitsCurrent, filepath.Join(unitDir, "hermes-gateway@.service")))
 }
 
 func doctorCommand(e env, args []string) int {
@@ -88,18 +82,13 @@ func machineReady(printer *progress.Printer) error {
 var unitDir = "/etc/systemd/system"
 
 // unitsCurrent fails unless every unit troupe ships is installed exactly as this binary
-// renders it, and the sandbox daemon runs as sbx-daemon.service, enabled at boot. It reads
-// only files and systemd: never sbx, which could start a daemon of its own.
+// renders it.
 func unitsCurrent() error {
 	names, err := unitNames()
 	if err != nil {
 		return err
 	}
 	for _, name := range names {
-		// The microsandbox unit matters only on a machine that has msb.
-		if name == agent.MicroUnitPrefix+".service" && !sbx.MicroInstalled() {
-			continue
-		}
 		want, err := renderUnit(name)
 		if err != nil {
 			return err
@@ -111,28 +100,6 @@ func unitsCurrent() error {
 		if string(installed) != want {
 			return fmt.Errorf("%s differs from this troupe's: run the installer again", name)
 		}
-	}
-	return daemonOwned(guard.Default().Sandboxd)
-}
-
-// daemonOwned fails unless sbx-daemon.service is enabled and active, and a running sandbox
-// daemon is the unit's own process.
-func daemonOwned(sandboxd string) error {
-	show := func(property string) string {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		out, _ := exec.CommandContext(ctx, "systemctl", "show", "sbx-daemon.service", "-p", property, "--value").Output()
-		return strings.TrimSpace(string(out))
-	}
-	if state := show("UnitFileState"); state != "enabled" {
-		return fmt.Errorf("sbx-daemon.service is not enabled (%s): run the installer again", state)
-	}
-	if state := show("ActiveState"); state != "active" {
-		return fmt.Errorf("sbx-daemon.service is not active (%s): run the installer again", state)
-	}
-	pid, err := os.ReadFile(filepath.Join(sandboxd, "sandboxd.pid"))
-	if err == nil && strings.TrimSpace(string(pid)) != show("MainPID") {
-		return fmt.Errorf("the sandbox daemon (pid %s) runs outside sbx-daemon.service: stop it (sbx daemon stop), then sudo systemctl restart sbx-daemon.service", strings.TrimSpace(string(pid)))
 	}
 	return nil
 }

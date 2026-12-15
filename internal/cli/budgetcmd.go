@@ -7,28 +7,28 @@ import (
 	"flag"
 	"fmt"
 
+	"github.com/starknet-innovation/troupe/internal/agent"
 	"github.com/starknet-innovation/troupe/internal/budget"
-	"github.com/starknet-innovation/troupe/internal/guard"
 	"github.com/starknet-innovation/troupe/internal/help"
+	"github.com/starknet-innovation/troupe/internal/msb"
 	"github.com/starknet-innovation/troupe/internal/progress"
-	"github.com/starknet-innovation/troupe/internal/sbx"
 )
 
 var budgetHelp = help.Render(help.Command{
-	Summary:  "Check this machine has room for a new sandbox before another tool creates it.",
+	Summary:  "Check this machine has room for a new VM before another tool creates it.",
 	Usage:    []string{"budget check --name NAME --cpu N --memory GiB --disk GiB [--count N]"},
 	Commands: []help.Row{{Name: "check", Desc: "Whether it fits, by the exit code below."}},
 	Flags: []help.Flag{
-		{Name: "name", Value: "NAME", Desc: "The sandbox, as the messages name it.", Required: true},
+		{Name: "name", Value: "NAME", Desc: "The VM, as the messages name it.", Required: true},
 		{Name: "cpu", Value: "N", Desc: "Its CPUs.", Required: true},
 		{Name: "memory", Value: "GiB", Desc: "Its memory in GiB.", Required: true},
 		{Name: "disk", Value: "GiB", Desc: "The disk it adds in GiB: its root and Docker disks.", Required: true},
-		{Name: "count", Value: "N", Desc: "How many sandboxes of these sizes, all at once.", Default: "1"},
+		{Name: "count", Value: "N", Desc: "How many VMs of these sizes, all at once.", Default: "1"},
 	},
 	Notes: []string{
 		"Exit 0: it fits. Exit 3: over budget, by the amounts shown; the caller decides. Exit 1: it can never",
 		"fit (larger than the machine), or the check could not run.",
-		"Counts every running sandbox, troupe's or not, as create does. Never asks; changes no sandbox.",
+		"Counts every running VM in troupe's microsandbox home (~/.troupe/msb), as create does. Never asks; changes no VM.",
 	},
 })
 
@@ -51,17 +51,17 @@ func budgetCommand(e env, args []string) int {
 	if !ok {
 		return code
 	}
-	if len(rest) != 0 || !sandboxName.MatchString(w.Name) || w.CPUs < 1 || w.MemoryGiB < 1 || w.DiskGrowthGiB < 0 || w.Count < 1 {
+	if len(rest) != 0 || !vmName.MatchString(w.Name) || w.CPUs < 1 || w.MemoryGiB < 1 || w.DiskGrowthGiB < 0 || w.Count < 1 {
 		return usageError(e, budgetHelp, "budget check needs --name, and --cpu, --memory, --disk and --count as whole numbers")
 	}
 	printer := progress.New(label(w.Name))
 	printer.Out, printer.Err = e.out, e.err
-	return budgetCheck(e, sbx.Runner{Paths: guard.Default(), Log: stateFile(w.Name, "budget.log")}, printer, w)
+	return budgetCheck(e, msb.Runner{Log: agent.LogFile(w.Name, "budget.log")}, printer, w)
 }
 
-// budgetCheck reports whether a new sandbox of w's size fits, as create's check does for a new
+// budgetCheck reports whether a new VM of w's size fits, as create's check does for a new
 // agent, without asking: 0 fits, 3 over budget (the caller decides), 1 never fits or unknown.
-func budgetCheck(e env, runner sbx.Runner, printer *progress.Printer, w budget.Want) int {
+func budgetCheck(e env, runner msb.Runner, printer *progress.Printer, w budget.Want) int {
 	w.NewVM = true
 	err := checkBudget(e, runner, printer, w, reportBudget)
 	switch {

@@ -19,24 +19,26 @@ import (
 	"time"
 
 	"github.com/starknet-innovation/troupe/internal/agent"
-	"github.com/starknet-innovation/troupe/internal/guard"
-	"github.com/starknet-innovation/troupe/internal/sbx"
+	"github.com/starknet-innovation/troupe/internal/msb"
+	"github.com/starknet-innovation/troupe/internal/registry"
 )
 
-// harvestSbx answers the inventory from inventory.json and runs the real guest job on this
+// harvestMsb answers the inventory from inventory.json and runs the real guest job on this
 // host's python3, against the live home TROUPE_TEST_HERMES_HOME names, with a stand-in Hermes
 // folder whose package manager names that python3. It keeps the last job archive (with its
 // request.json) and, when answer exists, prints it instead of running the job.
-const harvestSbx = `#!/bin/sh
+const harvestMsb = `#!/bin/sh
 d=$(dirname "$0")
-printf 'sbx %s\n' "$1" >> "$d/calls"
 case "$1" in
-  ls) cat "$d/inventory.json" ;;
+  ls) echo "msb ls" >> "$d/calls"; cat "$d/inventory.json" ;;
+  inspect) echo '{"config":{"resources":{"cpus":2,"memory_mib":2048}}}' ;;
   exec)
-    shift; [ "$1" = -i ] && shift; [ "$1" = --workdir ] && shift 2; shift
+    echo "msb exec" >> "$d/calls"
+    shift; [ "$1" = --workdir ] && shift 2; shift 2
     script=$3; shift 6
     cat > "$d/request.tar"
     if [ -f "$d/answer" ]; then cat "$d/answer"; exit 0; fi
+    export TROUPE_TEST_HERMES_HOME="$(cat "$d/live")"
     exec sh -c "$script" sh "$(command -v python3)" "$d/hermes" "$@" < "$d/request.tar" ;;
 esac
 `
@@ -49,8 +51,8 @@ const (
 	newer  = base + "Newer seed rule.\n"
 )
 
-// harvestHost is a kits root (no version control) with ada on the base kit, ada's last
-// recreate's receipts, a live home for the guest job and a fake sbx.
+// harvestHost is troupe's data folder with ada on a kit, ada's last recreate's receipts, a live
+// home for the guest job and a fake msb.
 type harvestHost struct {
 	t                             *testing.T
 	dir, root, seeds, live, tools string
@@ -77,11 +79,17 @@ func newHarvestHost(t *testing.T, c harvestCase) *harvestHost {
 	// Never the operator's own troupe data or settings: harvest reads every agent troupe knows.
 	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "xdg-data"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "xdg-config"))
-	h := &harvestHost{t: t, dir: dir, root: filepath.Join(dir, "kits"), live: filepath.Join(dir, "live/.hermes"),
+	h := &harvestHost{t: t, dir: dir, root: filepath.Join(dir, "data"), live: filepath.Join(dir, "live/.hermes"),
 		tools: filepath.Join(dir, "tools"), out: &bytes.Buffer{}, err: &bytes.Buffer{}, expected: []string{notes, skill}}
-	h.seeds = filepath.Join(h.root, "kits/coder/files/home/.hermes")
-	write(t, filepath.Join(h.root, "kits/coder/coder.yaml"), "# syntax=docker/sandbox-kit:3\nkind: workload\n", 0o644)
-	write(t, filepath.Join(h.root, "agents/ada/sbxenv.yaml"), "name: ada\nkits:\n  - \"../../kits/coder\"\n  - \".\"\n", 0o644)
+	h.seeds = filepath.Join(h.root, "kits/coder-1.2.0/files/home/.hermes")
+	write(t, filepath.Join(h.root, "kits/coder-1.2.0/kit.json"), `{"reference":"registry.example/kits/coder:1.2.0","type":"coder","version":"1.2.0","hermes":"0.22.2","format":2}`, 0o644)
+	if err := os.MkdirAll(filepath.Join(h.root, "agents/ada"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.WriteRecord(filepath.Join(h.root, "agents/ada"), registry.Record{Reference: "registry.example/kits/coder:1.2.0",
+		Type: "coder", Version: "1.2.0", CreatedAt: "2026-09-23T17:00:00Z", DisplayName: "Ada", CPUs: 2, MemoryGiB: 2, RootGiB: 10}); err != nil {
+		t.Fatal(err)
+	}
 	write(t, filepath.Join(h.seeds, skill), base, 0o644)
 	write(t, filepath.Join(h.seeds, notes), "notes\n", 0o644)
 	reseed := filepath.Join(dir, "state/ada/reseed/completed/2026-09-23T17:24:06Z")
@@ -127,15 +135,15 @@ func newHarvestHost(t *testing.T, c harvestCase) *harvestHost {
 	if vmID == "" {
 		vmID = "fresh"
 	}
-	write(t, filepath.Join(h.tools, "sbx"), harvestSbx, 0o755)
-	write(t, filepath.Join(h.tools, "inventory.json"), `[{"name":"ada","id":"`+vmID+`","status":"running"}]`, 0o644)
+	write(t, filepath.Join(h.tools, "msb"), harvestMsb, 0o755)
+	t.Setenv("TROUPE_MSB_HOME", filepath.Join(dir, "msb-home"))
+	write(t, filepath.Join(h.tools, "inventory.json"), `[{"name":"ada","created_at":"`+vmID+`","status":"Running"}]`, 0o644)
 	write(t, filepath.Join(h.tools, "hermes/pm/__init__.py"), "", 0o644)
 	write(t, filepath.Join(h.tools, "hermes/pm/environments.py"), "import shutil\nfrom pathlib import Path\n"+
 		"def project_python(root):\n    return Path(shutil.which('python3'))\n", 0o644)
-	t.Setenv("TROUPE_TEST_HERMES_HOME", h.live)
-	h.e = env{ctx: context.Background(), out: h.out, err: h.err, kitsFlag: h.root, tools: tools{
-		runner: sbx.Runner{Binary: filepath.Join(h.tools, "sbx"), Log: filepath.Join(dir, "sbx.log"),
-			Paths: guard.Paths{Pairs: filepath.Join(dir, "pairs")}, Probe: func(context.Context) error { return nil }},
+	write(t, filepath.Join(h.tools, "live"), h.live, 0o644)
+	h.e = env{ctx: context.Background(), out: h.out, err: h.err, data: h.root, tools: tools{
+		runner:  msb.Runner{Binary: filepath.Join(h.tools, "msb"), Log: filepath.Join(dir, "msb.log")},
 		scratch: filepath.Join(dir, "scratch"),
 		state:   filepath.Join(dir, "state"),
 		updates: filepath.Join(dir, "live-apply"),
@@ -144,7 +152,7 @@ func newHarvestHost(t *testing.T, c harvestCase) *harvestHost {
 	return h
 }
 
-// changeSeed changes a seed in the kits.
+// changeSeed changes a seed in the kit.
 func (h *harvestHost) changeSeed(rel, text string) {
 	write(h.t, filepath.Join(h.seeds, rel), text, 0o644)
 }
@@ -262,7 +270,7 @@ func (h *harvestHost) exists(rel string) bool {
 	return err == nil
 }
 
-func (h *harvestHost) sbxCalls() string {
+func (h *harvestHost) msbCalls() string {
 	data, _ := os.ReadFile(filepath.Join(h.tools, "calls"))
 	return string(data)
 }
@@ -354,7 +362,7 @@ func TestHarvestCollectsAnAgentChangeWithItsExactBasePrivately(t *testing.T) {
 		t.Fatalf("scratch line %q", lines[1])
 	}
 	// Blending is the user's; troupe names the command that then replaces the agent's skills.
-	if !strings.HasPrefix(lines[2], "next: blend the lessons") || !strings.HasSuffix(lines[2], "then run troupe reseed skills ada") {
+	if !strings.HasPrefix(lines[2], "next: blend the lessons") || !strings.HasSuffix(lines[2], "publish a new version of the kit, then run troupe upgrade ada") {
 		t.Fatalf("next step %q", lines[2])
 	}
 	folder := filepath.Join("files", skill)
@@ -393,33 +401,6 @@ func TestHarvestCollectsAnAgentChangeWithItsExactBasePrivately(t *testing.T) {
 	}
 }
 
-// An agent troupe created from a published kit is harvested the same way: its seeds are the
-// pinned kit's files in troupe's data folder, and no kits root is needed.
-func TestHarvestAPublishedAgent(t *testing.T) {
-	h := newHarvestHost(t, harvestCase{})
-	t.Setenv("XDG_DATA_HOME", h.dir) // troupe's data folder is then h.dir/troupe
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h.dir, "config"))
-	data := filepath.Join(h.dir, "troupe")
-	kit := filepath.Join(data, "kits/coder-1.2.0")
-	write(t, filepath.Join(kit, "kit.json"), `{"reference":"ghcr.io/example/coder:1.2.0","type":"coder","version":"1.2.0","hermes":"0.22.2"}`, 0o644)
-	write(t, filepath.Join(kit, "files/home/.hermes", skill), base, 0o644)
-	write(t, filepath.Join(kit, "files/home/.hermes", notes), "notes\n", 0o644)
-	write(t, filepath.Join(data, "agents/ada/sbxenv.yaml"), "name: ada\nkits:\n  - \"ghcr.io/example/coder:1.2.0\"\n  - \".\"\n", 0o600)
-	os.RemoveAll(h.root) // no kits root at all
-	h.e.kitsFlag = ""
-	lines, _ := h.collect()
-	if len(lines) != 3 || !strings.HasPrefix(lines[0], "changed_by_agent "+skill+" base=") || strings.Contains(lines[0], "seed_changed") {
-		t.Fatalf("lines %q\n%s", lines, h.err.String())
-	}
-	if !strings.HasSuffix(lines[2], "publish a new version of the kit, then run troupe upgrade ada") {
-		t.Fatalf("next step %q", lines[2])
-	}
-	if h.read(filepath.Join("files", skill, "seed")) != base {
-		t.Fatal("the seed is not the pinned kit's")
-	}
-}
-
-// The base comes from troupe's own receipts: git is not needed on the host.
 func TestHarvestFindsTheBaseWithoutGit(t *testing.T) {
 	h := newHarvestHost(t, harvestCase{})
 	bin := filepath.Join(h.dir, "nogit")
@@ -487,12 +468,9 @@ func TestHarvestReportsADeletedLiveFile(t *testing.T) {
 
 func TestHarvestPreconditionsStopBeforeAnyGuestRead(t *testing.T) {
 	cases := map[string]func(h *harvestHost){
-		"unregistered_or_unresolvable_agent": func(h *harvestHost) { os.Remove(filepath.Join(h.root, "agents/ada/sbxenv.yaml")) },
-		"sandbox_preflight_failed": func(h *harvestHost) {
-			h.e.tools.runner.Probe = func(context.Context) error { return context.DeadlineExceeded }
-		},
+		"unregistered_or_unresolvable_agent": func(h *harvestHost) { os.Remove(filepath.Join(h.root, "agents/ada", registry.AgentFile)) },
 		"running_vm_is_not_the_last_reseed_or_migrate": func(h *harvestHost) {
-			write(t, filepath.Join(h.tools, "inventory.json"), `[{"name":"ada","id":"replaced"}]`, 0o644)
+			write(t, filepath.Join(h.tools, "inventory.json"), `[{"name":"ada","created_at":"replaced","status":"Running"}]`, 0o644)
 		},
 		"no_completed_reseed": func(h *harvestHost) { os.RemoveAll(filepath.Join(h.dir, "state")) },
 	}
@@ -500,20 +478,14 @@ func TestHarvestPreconditionsStopBeforeAnyGuestRead(t *testing.T) {
 		h := newHarvestHost(t, harvestCase{})
 		change(h)
 		h.blocked(class)
-		if strings.Contains(h.sbxCalls(), "sbx exec") {
-			t.Fatalf("%s: guest read after a refusal: %s", class, h.sbxCalls())
+		if strings.Contains(h.msbCalls(), "msb exec") {
+			t.Fatalf("%s: guest read after a refusal: %s", class, h.msbCalls())
 		}
 		if _, err := os.Stat(filepath.Join(h.dir, "scratch")); err == nil {
 			t.Fatalf("%s: a refusal left a collection", class)
 		}
 	}
-	// A suspended agent (a disposable copy exists) is refused before any sbx call.
 	h := newHarvestHost(t, harvestCase{})
-	write(t, filepath.Join(h.dir, "pairs/ada.json"), `{"phase": "copying"}`, 0o644)
-	h.blocked("sandbox_preflight_failed")
-	if h.sbxCalls() != "" {
-		t.Fatalf("sbx calls for a suspended agent: %s", h.sbxCalls())
-	}
 	h.e.tools.runner.Binary = "/nonexistent"
 	h.out.Reset()
 	h.err.Reset()
@@ -597,8 +569,8 @@ func TestHarvestRefusesAnUnreadableAppliedUpdate(t *testing.T) {
 	h.update("20260923T190000Z", map[string]*string{}, "passed", nil)
 	write(t, filepath.Join(h.dir, "live-apply/ada/20260923T190000Z/plan.json"), `{"files": {"x": "no after"}}`, 0o644)
 	h.blocked("update_receipt_unreadable")
-	if h.sbxCalls() != "" {
-		t.Fatalf("sbx calls: %s", h.sbxCalls())
+	if h.msbCalls() != "" {
+		t.Fatalf("msb calls: %s", h.msbCalls())
 	}
 }
 
@@ -716,12 +688,12 @@ func TestHarvestRefusesInflatedGuestAnswers(t *testing.T) {
 	}
 }
 
-// A stopped agent is never started to be read: sbx exec would boot his VM.
+// A stopped agent is never started to be read: msb exec would boot his VM.
 func TestHarvestRefusesAStoppedAgent(t *testing.T) {
 	h := newHarvestHost(t, harvestCase{})
-	write(t, filepath.Join(h.tools, "inventory.json"), `[{"name":"ada","id":"fresh","status":"stopped"}]`, 0o644)
+	write(t, filepath.Join(h.tools, "inventory.json"), `[{"name":"ada","created_at":"fresh","status":"Stopped"}]`, 0o644)
 	h.blocked("agent_not_running")
-	if strings.Contains(h.sbxCalls(), "exec") {
-		t.Fatalf("calls: %s", h.sbxCalls())
+	if strings.Contains(h.msbCalls(), "exec") {
+		t.Fatalf("calls: %s", h.msbCalls())
 	}
 }

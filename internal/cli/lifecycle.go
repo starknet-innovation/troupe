@@ -12,9 +12,8 @@ import (
 	"github.com/starknet-innovation/troupe/internal/config"
 	"github.com/starknet-innovation/troupe/internal/guard"
 	"github.com/starknet-innovation/troupe/internal/help"
+	"github.com/starknet-innovation/troupe/internal/msb"
 	"github.com/starknet-innovation/troupe/internal/progress"
-	"github.com/starknet-innovation/troupe/internal/registry"
-	"github.com/starknet-innovation/troupe/internal/sbx"
 )
 
 var startHelp = help.Render(help.Command{
@@ -23,7 +22,7 @@ var startHelp = help.Render(help.Command{
 	Args:    []help.Arg{{Name: "AGENT", Desc: "The agent to start."}},
 	Flags:   []help.Flag{{Name: "force", Desc: "Start even over the machine's resource budget.", Default: "ask"}},
 	Notes: []string{
-		"Waits until its gateway runs, with Slack connected when its kit uses Slack.",
+		"Starts its VM, which runs its gateway, and waits until the gateway is up (with Slack connected when its kit uses Slack).",
 		"Asks for sudo. An agent larger than the whole machine is refused.",
 	},
 })
@@ -50,22 +49,15 @@ var drainHelp = help.Render(help.Command{
 	Notes: []string{"The gateway stays drained until it stops. A stopped VM is skipped, not booted."},
 })
 
-var gatewayHelp = help.Render(help.Command{
-	Summary:  "Stop an agent's gateway inside its VM (the gateway unit's ExecStop).",
-	Usage:    []string{"gateway stop AGENT"},
-	Commands: []help.Row{{Name: "stop AGENT", Desc: "Stop the gateway: SIGTERM, then wait up to 60 seconds."}},
-	Args:     []help.Arg{{Name: "AGENT", Desc: "The agent whose gateway stops."}},
-})
-
-// lifecycleAgent builds the agent a lifecycle command acts on. Start and stop need the kits
-// root (the agent must be registered); drain and gateway stop run from units and other
-// procedures, so they take any well-formed sandbox name.
+// lifecycleAgent builds the agent a lifecycle command acts on. Most commands need an agent
+// troupe knows; drain and delete run on what is left of one too, so they take any well-formed
+// name.
 func lifecycleAgent(e env, command, name string, registered bool) (*agent.Agent, error) {
-	if !sandboxName.MatchString(name) {
+	if !vmName.MatchString(name) {
 		return nil, fmt.Errorf("malformed agent name: %s", name)
 	}
-	// A broken settings file stops a command the operator runs; drain and gateway stop run from
-	// units and recovery and must not stop on it.
+	// A broken settings file stops a command the operator runs; drain runs from recovery and
+	// must not stop on it.
 	if _, err := config.LoadMachine(); err != nil && registered {
 		return nil, err
 	}
@@ -76,38 +68,19 @@ func lifecycleAgent(e env, command, name string, registered bool) (*agent.Agent,
 		Paths:    guard.Default(),
 		Terminal: os.Stdin,
 		Timing:   agent.DefaultTiming(),
-	}
-	a.Runner = sbx.Runner{Paths: a.Paths, Log: agent.LogFile(name, command+".log"), Backend: agentBackend(e, name)}
-	// The microsandbox backend is experimental: what it does not do yet is refused here, before
-	// anything runs, never tried on a VM Docker Sandbox does not have.
-	if a.Runner.Micro() && !microCommands[command] {
-		return nil, fmt.Errorf("%s runs on microsandbox, where troupe %s is not supported yet", name, command)
+		Runner:   msb.Runner{Log: agent.LogFile(name, command+".log")},
 	}
 	if registered {
-		reg, _, err := e.registry()
-		if err != nil {
-			return nil, err
-		}
-		base, err := reg.Base(name)
+		reg := e.registry()
+		folder, err := reg.Folder(name)
 		if err != nil {
 			return nil, err
 		}
 		printer.Agent = displayName(reg, name)
-		// Slack settings: a local agent's base kit's, or a published agent's own.
-		if _, err := os.Stat(filepath.Join(base, "slack.env")); err == nil {
-			a.Slack = true
-		}
-		if folder, err := reg.Folder(name); err == nil && registry.IsPublished(base) {
-			_, err := os.Stat(filepath.Join(folder, "slack.env"))
-			a.Slack = err == nil
-		}
+		a.Slack = exists(filepath.Join(folder, "slack.env"))
 	}
 	return a, nil
 }
-
-// microCommands are the commands that work on a microsandbox agent.
-var microCommands = map[string]bool{"create": true, "start": true, "stop": true, "chat": true, "drain": true,
-	"delete": true, "vm": true}
 
 func startCommand(e env, args []string) int {
 	force := false
@@ -124,10 +97,7 @@ func startCommand(e env, args []string) int {
 	if err != nil {
 		return fail(e, err)
 	}
-	reg, _, err := e.registry()
-	if err != nil {
-		return fail(e, err)
-	}
+	reg := e.registry()
 	kit, err := agent.ReadKit(reg, rest[0])
 	if err != nil {
 		return fail(e, err)
@@ -190,7 +160,7 @@ func drainCommand(e env, args []string) int {
 }
 
 var vmHelp = help.Render(help.Command{
-	Summary: "Start or stop a microsandbox agent's VM (its unit's ExecStart and ExecStop).",
+	Summary: "Start or stop an agent's VM (its unit's ExecStart and ExecStop).",
 	Usage:   []string{"vm start AGENT", "vm stop AGENT"},
 	Commands: []help.Row{
 		{Name: "start AGENT", Desc: "Read the agent's keys and start its VM with them."},
@@ -200,7 +170,7 @@ var vmHelp = help.Render(help.Command{
 	Notes: []string{"systemd runs these as the host user; use troupe start and troupe stop yourself."},
 })
 
-// vmCommand is a microsandbox agent's unit: it takes no lock and no sudo, as systemd runs it.
+// vmCommand is an agent's unit: it takes no lock and no sudo, as systemd runs it.
 func vmCommand(e env, args []string) int {
 	if helpRequested(args) {
 		fmt.Fprint(e.out, vmHelp)
@@ -216,21 +186,19 @@ func vmCommand(e env, args []string) int {
 	if len(rest) != 1 {
 		return usageError(e, vmHelp, "vm %s: name one agent", args[0])
 	}
-	a, err := lifecycleAgent(e, "vm", rest[0], true)
+	// The unit runs these: a broken settings file must not keep a VM from stopping.
+	a, err := lifecycleAgent(e, "vm", rest[0], false)
 	if err != nil {
 		return fail(e, err)
-	}
-	if !a.Runner.Micro() {
-		return fail(e, fmt.Errorf("%s is not a microsandbox agent", rest[0]))
 	}
 	if args[0] == "stop" {
 		return a.Report(a.VMStop(e.ctx))
 	}
 	// msb first: a unit that cannot find it must not read the keys at every retry.
-	if !sbx.MicroInstalled() {
+	if !msb.Installed() {
 		return fail(e, errors.New("msb is not on PATH or in ~/.local/bin"))
 	}
-	store, err := agentStore(e, rest[0], a)
+	store, err := agentStore(e, rest[0])
 	if err != nil {
 		return fail(e, err)
 	}
@@ -242,26 +210,4 @@ func vmCommand(e env, args []string) int {
 		return fail(e, err)
 	}
 	return 0
-}
-
-func gatewayCommand(e env, args []string) int {
-	if helpRequested(args) {
-		fmt.Fprint(e.out, gatewayHelp)
-		return 0
-	}
-	if len(args) == 0 || args[0] != "stop" {
-		return usageError(e, gatewayHelp, "gateway needs the stop subcommand")
-	}
-	rest, code, ok := subcommand(e, "gateway stop", gatewayHelp, args[1:], nil)
-	if !ok {
-		return code
-	}
-	if len(rest) != 1 {
-		return usageError(e, gatewayHelp, "gateway stop: name one agent")
-	}
-	a, err := lifecycleAgent(e, "gateway", rest[0], false)
-	if err != nil {
-		return usageError(e, gatewayHelp, "%v", err)
-	}
-	return a.Report(a.GatewayStop(e.ctx))
 }

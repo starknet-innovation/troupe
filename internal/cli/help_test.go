@@ -30,22 +30,31 @@ func TestHelpListsOnlyUserCommands(t *testing.T) {
 	for _, m := range listed {
 		names = append(names, m[1])
 	}
-	want := "chat config create delete doctor guard reset resize restart secret start stop update upgrade version"
+	want := "chat config create delete doctor rebuild reset resize restart secret start stop update upgrade version"
 	if devBuild {
-		want = "agents budget chat config create delete doctor guard harvest kit reseed reset resize restart secret start stop storage update upgrade version"
+		want = "agents budget chat config create delete doctor harvest kit rebuild reseed reset resize restart secret start stop update upgrade version"
 	}
 	if got := strings.Join(names, " "); got != want {
 		t.Fatalf("listed: %s", got)
 	}
-	_, guardOut, _ := run("guard", "--help")
-	if !strings.Contains(guardOut, "guard probe") || !strings.Contains(guardOut, "guard check NAME") {
-		t.Fatalf("guard help:\n%s", guardOut)
+	// No build has a global flag or a backend to choose.
+	if code, _, errs := run("--kits", t.TempDir(), "--help"); code != 2 || !strings.Contains(errs, "-kits") {
+		t.Errorf("--kits: exit %d: %s", code, errs)
+	}
+	if code, _, errs := run("create", "hermes", "--name", "jane", "--backend", "microsandbox"); code != 2 || !strings.Contains(errs, "-backend") {
+		t.Errorf("--backend: exit %d: %s", code, errs)
+	}
+	// Docker Sandbox's commands are gone from every build.
+	for _, gone := range []string{"guard", "gateway", "storage"} {
+		if code, _, errs := run(gone, "--help"); code != 2 || !strings.Contains(errs, "unknown command") {
+			t.Errorf("%s: exit %d: %s", gone, code, errs)
+		}
 	}
 }
 
 // Hidden commands still run and keep their own help.
 func TestHiddenCommandsStillRun(t *testing.T) {
-	for _, args := range [][]string{{"drain", "--help"}, {"gateway", "--help"}, {"guard", "check", "--help"}, {"units", "--help"}} {
+	for _, args := range [][]string{{"drain", "--help"}, {"vm", "--help"}, {"vm", "start", "--help"}, {"units", "--help"}} {
 		code, out, _ := run(args...)
 		if code != 0 || !strings.Contains(out, "Usage:") {
 			t.Errorf("%v: exit %d\n%s", args, code, out)
@@ -56,20 +65,22 @@ func TestHiddenCommandsStillRun(t *testing.T) {
 	}
 }
 
-// A broken settings file never stops a unit's ExecStop: gateway stop reaches its own checks
-// (here a probe against an empty sandboxd folder) instead of failing on the settings.
-func TestGatewayStopIgnoresABrokenSettingsFile(t *testing.T) {
-	config := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", config)
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	t.Setenv("TROUPE_SANDBOXD_DIR", t.TempDir())
-	os.MkdirAll(config+"/troupe", 0o700)
-	os.WriteFile(config+"/troupe/config.json", []byte(`{"timezone": 5}`), 0o600)
-	code, _, errs := run("gateway", "stop", "ada")
-	if code != 1 || !strings.Contains(errs, "sandboxd_unhealthy") {
-		t.Fatalf("exit %d: %s", code, errs)
+// A broken settings file never stops drain, which recovery runs, nor the stop of a VM, which
+// its unit runs: each reaches msb (here a fake that lists no VM) instead of failing on the
+// settings. A command the operator runs does stop.
+func TestDrainAndVMStopIgnoreABrokenSettingsFile(t *testing.T) {
+	h, bin := home(t)
+	os.MkdirAll(filepath.Join(h, ".config/troupe"), 0o700)
+	os.WriteFile(filepath.Join(h, ".config/troupe/config.json"), []byte(`{"timezone": 5}`), 0o600)
+	code, _, errs := run("drain", "ada")
+	if strings.Contains(errs, "timezone") || !strings.Contains(msbCalls(bin), "msb ls") {
+		t.Fatalf("exit %d: %s\n%s", code, errs, msbCalls(bin))
 	}
-	if code, _, _ := run("config", "list"); code != 1 {
+	os.Remove(filepath.Join(bin, "msb-calls"))
+	if code, _, errs := run("vm", "stop", "ada"); code != 0 || !strings.Contains(msbCalls(bin), "msb ls") {
+		t.Fatalf("vm stop: exit %d: %s\n%s", code, errs, msbCalls(bin))
+	}
+	if code, _, errs := run("config", "list"); code != 1 || !strings.Contains(errs, "timezone") {
 		t.Fatalf("config list accepted a broken file: exit %d", code)
 	}
 }
@@ -80,10 +91,9 @@ func TestEveryHelpFitsAndDescribesItsFlags(t *testing.T) {
 	// A docker that fails: a type's help reads no registry here, and says so within the width.
 	home(t)
 	forms := [][]string{{}, {"create", "hermes"}, {"secret", "set"}, {"secret", "check"},
-		{"config", "get"}, {"guard", "probe"}, {"guard", "check"}, {"units", "render"}, {"gateway", "stop"}}
+		{"config", "get"}, {"units", "render"}, {"vm", "start"}, {"vm", "stop"}}
 	if devBuild {
-		forms = append(forms, []string{"agents", "list"}, []string{"agents", "show"}, []string{"reseed", "skills"}, []string{"budget", "check"},
-			[]string{"storage", "check"}, []string{"kit", "label"})
+		forms = append(forms, []string{"agents", "list"}, []string{"agents", "show"}, []string{"reseed", "skills"}, []string{"budget", "check"}, []string{"kit", "label"})
 	}
 	for _, c := range commandList {
 		forms = append(forms, []string{c.name})
@@ -110,10 +120,10 @@ func TestCreateHelpIsTheKits(t *testing.T) {
 		t.Fatal(errs)
 	}
 	sizes := `"defaults":{"cpus":8,"memory_gib":12,"root_gib":100,"docker_gib":20}`
-	coder := `{"format":1,` + sizes + `,"settings":[{"env":"GITHUB_ORGANIZATIONS","prompt":"GitHub organizations it may work in","pattern":"x"}],"services":[` +
-		`{"name":"venice","prompt":"Venice API key","required":true,"delivery":"native","domains":["api.venice.ai"]},` +
-		`{"name":"slack-bot","prompt":"Slack bot token (xoxb-…)","required":true,"slack":true,"delivery":"placeholder","env":"SLACK_BOT_TOKEN","hosts":["slack.com"],"placeholder":"p-{agent}"},` +
-		`{"name":"extra","prompt":"An extra key.","delivery":"native","domains":["api.example.com"]}]}`
+	coder := `{"format":2,` + sizes + `,"settings":[{"env":"GITHUB_ORGANIZATIONS","prompt":"GitHub organizations it may work in","pattern":"x"}],"services":[` +
+		`{"name":"model","prompt":"Model API key","required":true,"env":"MODEL_API_KEY","hosts":["api.example.com"]},` +
+		`{"name":"slack-bot","prompt":"Slack bot token (xoxb-…)","required":true,"slack":true,"env":"SLACK_BOT_TOKEN","hosts":["slack.com"]},` +
+		`{"name":"extra","prompt":"An extra key.","env":"EXTRA_API_KEY","hosts":["extra.example.com"]}]}`
 	labels, _ := json.Marshal(map[string]string{published.LabelName: coder, "org.opencontainers.image.description": "A coding agent."})
 	os.WriteFile(filepath.Join(bin, "labels"), labels, 0o644)
 	os.WriteFile(filepath.Join(bin, "docker"), []byte("#!/bin/sh\necho \"docker $*\" >> \""+bin+"/calls\"\n"+
@@ -124,7 +134,7 @@ func TestCreateHelpIsTheKits(t *testing.T) {
 		t.Fatalf("exit %d: %s", code, errs)
 	}
 	for _, want := range []string{"Create a new coder agent", "Default: 8.", "Default: 12.", "Default: 100.", "Default: 20.", "The kit: A coding agent.",
-		"  GITHUB_ORGANIZATIONS  GitHub organizations it may work in. Optional.", "  venice                Venice API key. Required.",
+		"  GITHUB_ORGANIZATIONS  GitHub organizations it may work in. Optional.", "  model                 Model API key. Required.",
 		"  slack-bot             Slack bot token (xoxb-…). Required.", "  manager ", "  extra                 An extra key. Optional."} {
 		if !strings.Contains(out, want) {
 			t.Errorf("coder's help lacks %q:\n%s", want, out)

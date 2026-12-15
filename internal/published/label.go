@@ -20,9 +20,10 @@ import (
 // create reads it from the pinned image.
 const (
 	LabelName = "org.host.troupe.kit"
-	// Format is the newest label format this troupe reads. It grows only for a change an older
-	// troupe must not ignore: a field an older troupe may skip is added without it.
-	Format     = 1
+	// Format is the label format this troupe reads. It grows only for a change an older troupe
+	// must not ignore: a field an older troupe may skip is added without it. Format 1 was a kit
+	// for Docker Sandbox, which this troupe does not run.
+	Format     = 2
 	labelLimit = 64 << 10
 )
 
@@ -38,11 +39,12 @@ type Kit struct {
 var (
 	ErrNoLabel     = errors.New("the kit has no troupe label")
 	ErrNewerFormat = errors.New("the kit's troupe label is in a newer format")
+	ErrOldFormat   = errors.New("the kit's troupe label is in format 1, a kit for Docker Sandbox")
 )
 
 // DecodeLabel reads a kit's label. A field this troupe does not know is skipped, so a kit may
-// add one without locking out installed troupes; a newer Format is refused before any other
-// field is read, since only its publisher's troupe knows what it holds. The size cap comes
+// add one without locking out installed troupes; another Format is refused before any other
+// field is read, since only a troupe of that format knows what it holds. The size cap comes
 // first whatever the format: it bounds what troupe reads at all.
 func DecodeLabel(text string) (Kit, error) {
 	text = strings.TrimSpace(text)
@@ -64,6 +66,9 @@ func DecodeLabel(text string) (Kit, error) {
 	}
 	if only.Format < 1 {
 		return Kit{}, errors.New("no format")
+	}
+	if only.Format < Format {
+		return Kit{}, ErrOldFormat
 	}
 	var k Kit
 	if err := json.Unmarshal([]byte(text), &k); err != nil {
@@ -101,7 +106,8 @@ func (k Kit) Encode() (string, error) {
 }
 
 // SettingsClash refuses a setting that would set a line the kit's env template sets, or a
-// placeholder service's variable: each line of an agent's .env has one writer.
+// service's variable: each line of an agent's .env has one writer, and a service's variable is
+// the VM's, never the .env's.
 func SettingsClash(settings []Setting, template []byte, services []secret.KitService) error {
 	taken := map[string]bool{}
 	for _, line := range strings.Split(string(template), "\n") {
@@ -110,9 +116,7 @@ func SettingsClash(settings []Setting, template []byte, services []secret.KitSer
 		}
 	}
 	for _, s := range services {
-		if s.Env != "" {
-			taken[s.Env] = true
-		}
+		taken[s.Env] = true
 	}
 	for _, s := range settings {
 		if taken[s.Env] {
@@ -210,6 +214,8 @@ func decodeForError(reference string, err error) error {
 	switch {
 	case errors.Is(err, ErrNoLabel):
 		return fmt.Errorf("%s is too old for this troupe (it has no troupe label)", reference)
+	case errors.Is(err, ErrOldFormat):
+		return fmt.Errorf("%s is a kit for Docker Sandbox (label format 1); this troupe runs microsandbox kits (format %d): use a newer version of the kit", reference, Format)
 	case errors.Is(err, ErrNewerFormat):
 		return fmt.Errorf("%s needs a newer troupe: run `troupe update`", reference)
 	}

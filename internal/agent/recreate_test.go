@@ -8,201 +8,114 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/starknet-innovation/troupe/internal/guard"
+	"github.com/starknet-innovation/troupe/internal/msb"
 	"github.com/starknet-innovation/troupe/internal/progress"
 	"github.com/starknet-innovation/troupe/internal/registry"
-	"github.com/starknet-innovation/troupe/internal/sbx"
 	"github.com/starknet-innovation/troupe/internal/secret"
 )
 
-// The fake machine for a recreate: sbx keeps an inventory and secret records in files, guest
-// jobs pass unless fail-JOB exists, systemctl tracks one gateway unit, docker builds kits. sbx refuses kit
-// validate, as sbx 0.48 does for v3 source kits. Every call is appended to calls.
-const recreateSbx = `#!/bin/sh
-d=$(dirname "$0")/..
-case "$1" in
-  ls) cat "$d/inventory.json" ;;
-  stop) echo "sbx stop" >> "$d/calls"; [ -f "$d/fail-stop" ] && exit 1
-        sed 's/"running"/"stopped"/' "$d/inventory.json" > "$d/i" && mv "$d/i" "$d/inventory.json" ;;
-  rm) echo "sbx rm" >> "$d/calls"; [ -f "$d/fail-rm" ] && exit 1
-      python3 -c 'import json,sys; p=sys.argv[1]; json.dump([s for s in json.load(open(p)) if s["name"]!=sys.argv[2]], open(p,"w"))' "$d/inventory.json" "$2" ;;
-  env) case " $* " in *" --auto-approve "*|*" -y "*) echo "unknown flag" >&2; exit 1 ;; esac
-       if [ "$2" = plan ]; then echo "sbx env plan $3" >> "$d/calls"; [ -f "$d/fail-plan" ] && exit 1; echo "kits: coder ada"; exit 0; fi
-       case " $* " in *" create "*" --force "*) ;; *) exit 1 ;; esac
-       echo "sbx env create $SBX_ROOT_SIZE_SEEN" >> "$d/calls"; [ -f "$d/fail-create" ] && exit 1
-       echo "created with $DOCKER_SANDBOXES_ROOT_SIZE docker=$DOCKER_SANDBOXES_DOCKER_SIZE" >> "$d/calls"
-       [ -f "$d/image-ada" ] && echo "sandbox-kit-assembled:new" > "$d/image-ada"
-       python3 -c 'import json,sys; p=sys.argv[1]; json.dump([s for s in json.load(open(p)) if s["name"]!="ada"]+[{"name":"ada","id":"new","status":"running"}], open(p,"w"))' "$d/inventory.json" ;;
-  kit) echo "sbx kit $2" >> "$d/calls"; exit 1 ;;
-  settings) if [ "$2" = get ]; then cat "$d/sources" 2>/dev/null || echo '["docker.io/"]'; else echo "sbx settings set $4" >> "$d/calls"; echo "$4" > "$d/sources"; fi ;;
-  inspect) [ -f "$d/image-$2" ] || exit 1; printf '[{"name":"%s","image":"%s"}]' "$2" "$(cat "$d/image-$2")" ;;
-  template) if [ "$2" = ls ]; then cat "$d/templates.json" 2>/dev/null || echo '[]'; else echo "sbx template $*" >> "$d/calls"; if [ -f "$d/fail-template-rm" ]; then exit 1; fi; fi ;;
-  secret)
-    case "$2" in
-      ls) if [ "$3" = "--global" ]; then echo '{"secrets":[],"custom_secrets":[]}'; else cat "$d/records.json"; fi ;;
-      set-custom) case " $* " in *" --force "*) exit 1 ;; esac
-        echo "sbx secret set-custom $*" >> "$d/calls"
-        env=$(echo "$*" | sed 's/.*--env \([A-Z_]*\).*/\1/'); ph=$(echo "$*" | sed 's/.*--placeholder \([^ ]*\).*/\1/')
-        python3 - "$d/records.json" "$env" "$ph" <<'PY'
-import json, sys
-path, env, ph = sys.argv[1:]
-data = json.load(open(path))
-data["custom_secrets"] = [c for c in data["custom_secrets"] if c["env"] != env] + [{"env": env, "scope": "ada", "placeholder": ph}]
-json.dump(data, open(path, "w"))
-PY
-        ;;
-    esac ;;
-  exec)
-    if [ "$2" = -it ]; then echo "sbx $*" >> "$d/calls"; exit 0; fi
-    cat > /dev/null
-    while [ "$1" != "sh" ] || [ "$2" = "-c" ]; do shift; done
-    shift 3
-    echo "job $*" >> "$d/calls"
-    job=$1; [ "$job" = kit ] && job="kit-$2-$3"; [ "$job" = slack ] && job="slack-$2"
-    if [ -f "$d/answer-$job" ]; then cat "$d/answer-$job"; exit 0; fi
-    if [ -f "$d/fail-$job" ]; then echo '{"status": "failed", "class": "planted_failure", "output": "x"}'; exit 1; fi
-    case "$1" in
-      drain) if [ "$2" = cancel ]; then echo '{"running": true}'; else echo '{"running": true, "marker": true, "fresh": true, "state": "draining", "active": 0, "work": []}'; fi ;;
-      *) echo '{"status": "passed", "output": "fine"}' ;;
-    esac ;;
-esac
-`
-
-const recreateSystemctl = `#!/bin/sh
-d=$(dirname "$0")/..
-case "$1" in
-  show) case "$2" in hermes-gateway@*) cat "$d/mainpid" ;; *.service) echo 0 ;; *) case "$*" in *hermes-gateway@*) cat "$d/mainpid" ;; *) echo 0 ;; esac ;; esac ;;
-  is-active) case "$2" in *.timer) cat "$d/timer" ;; hermes-gateway@ada.service) cat "$d/active" ;; *) echo inactive ;; esac ;;
-  stop) echo "systemctl stop $2" >> "$d/calls"; case "$2" in *.timer) echo inactive > "$d/timer" ;; *) echo 0 > "$d/mainpid"; echo inactive > "$d/active" ;; esac ;;
-  start) echo "systemctl start $2" >> "$d/calls"; case "$2" in *.timer) echo active > "$d/timer" ;; *) echo 5555 > "$d/mainpid"; echo active > "$d/active" ;; esac ;;
-  *) echo "systemctl $*" >> "$d/calls" ;;
-esac
-`
-
-// recreateDocker is the host's docker CLI: it records each kit build (folder and descriptor)
-// and fails one when fail-build-FOLDER exists.
-const recreateDocker = `#!/bin/sh
-d=$(dirname "$0")/..
-[ "$1 $2" = "buildx build" ] || exit 2
-echo "docker build $(basename "$3") $4 $(basename "$5") $6 $7" >> "$d/calls"
-[ -f "$d/fail-build-$(basename "$3")" ] && { echo "planted build failure" >&2; exit 1; }
-exit 0
-`
-
-const recreateCreds = `#!/bin/sh
-exit 0
-`
-
+// rig is a machine with ada as troupe keeps her: her record and seeds in troupe's data folder,
+// on a kept kit with Slack and both kit tools, and her three keys stored.
 type rig struct {
-	t        *testing.T
-	dir      string
+	*machine
+	data     string
+	reg      registry.Registry
 	agent    *Agent
 	opts     RecreateOptions
 	out, err bytes.Buffer
 }
 
+// testRef is the pinned kit the rig's ada runs; testHermes, the Hermes version its record names.
+const (
+	testRef    = "ghcr.io/example/coder:1.2.0"
+	testHermes = "0.9.7"
+)
+
 func newRig(t *testing.T) *rig {
 	t.Helper()
-	dir := t.TempDir()
-	r := &rig{t: t, dir: dir}
-	bin := filepath.Join(dir, "bin")
-	os.Mkdir(bin, 0o755)
-	for name, text := range map[string]string{"sbx": recreateSbx, "systemctl": recreateSystemctl, "sudo": fakeSudo,
-		"docker": recreateDocker, "systemd-creds": recreateCreds} {
-		os.WriteFile(filepath.Join(bin, name), []byte(text), 0o755)
-	}
-	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-	t.Setenv("HOME", filepath.Join(dir, "home"))
-	os.MkdirAll(filepath.Join(dir, "sandboxd/containerd/state/io.containerd.runtime.v2.task/docker"), 0o755)
-	r.write("mainpid", "4242\n")
-	r.write("active", "active\n")
-	r.write("timer", "active\n")
-	r.write("inventory.json", `[{"name":"ada","id":"old","status":"running"},{"name":"grace","id":"g","status":"stopped"}]`)
-	r.write("records.json", `{"secrets":[{"scope":"ada","type":"service","name":"venice"}],"custom_secrets":[]}`)
-
-	paths := guard.Paths{Pairs: filepath.Join(dir, "pairs"), Sandboxd: filepath.Join(dir, "sandboxd")}
-	noProbe := func(context.Context) error { return nil }
+	r := &rig{machine: newMachine(t)}
+	r.write("unit-collector.timer", "active\n")
+	r.write("secrets-ada", "MODEL_API_KEY api.example.com\nSLACK_BOT_TOKEN slack.com,files.slack.com\nSLACK_APP_TOKEN slack.com\n")
 	clock := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	runner := sbx.Runner{Paths: paths, Binary: filepath.Join(bin, "sbx"), Log: filepath.Join(dir, "native.log"), Probe: noProbe}
 	r.agent = &Agent{
-		Name: "ada", Command: "reset", Paths: paths, Slack: true,
-		Terminal: strings.NewReader(""), Probe: noProbe, State: filepath.Join(dir, "state"),
+		Name: "ada", Command: "reset", Paths: guard.Paths{Pairs: r.path("pairs")}, Slack: true,
+		Terminal: strings.NewReader(""), State: r.path("state"),
 		Printer: &progress.Printer{Agent: "Ada", Out: &r.out, Err: &r.err, Now: func() time.Time { return clock }},
-		Runner:  runner,
-		Timing: Timing{ReadyTries: 3, ReadyEvery: time.Millisecond, StopWait: 50 * time.Millisecond, StopEvery: time.Millisecond,
-			Keepalive: time.Hour, Drain: DrainTiming{Poll: time.Millisecond, Refresh: time.Hour, Note: time.Hour}},
+		Runner:  r.runner(),
+		Timing:  testTiming(),
 	}
-	kits := r.kits()
-	kit, err := ReadKit(registry.Registry{Root: kits}, "ada")
+	r.kit()
+	r.reg = registry.Registry{Data: r.data, Boundary: [2]string{"C0BBBBBBBB", "C0CCCCCCCC"}}
+	services, err := r.reg.Services("ada")
 	if err != nil {
 		t.Fatal(err)
 	}
-	services, err := secret.Services("ada", []string{"venice"}, filepath.Join(kits, "kits", "coder"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := &secret.Store{Agent: "ada", Services: services, Root: filepath.Join(dir, "credentials"), Runner: runner}
+	store := &secret.Store{Agent: "ada", Services: services, Root: r.path("credentials")}
 	r.ciphertexts(store)
-	r.opts = RecreateOptions{Kit: kit, Secrets: store, Units: func() error { return nil },
-		CollectorTimer: "collector.timer",
-		Hold: func(context.Context, string) (func(), error) {
-			r.call("holder start")
-			return func() { r.call("holder stop") }, nil
-		}}
+	r.opts = RecreateOptions{Kit: r.readKit(), Secrets: store, Units: func() error { return nil }, CollectorTimer: "collector.timer"}
 	return r
 }
 
-func (r *rig) write(name, text string) {
+// kit writes troupe's data folder: the kept kit (its record, services, Slack manifest, tools and
+// seeds) and ada's folder (her record, seeds and Slack workspace).
+func (r *rig) kit() {
 	r.t.Helper()
-	os.MkdirAll(filepath.Dir(filepath.Join(r.dir, name)), 0o755)
-	if err := os.WriteFile(filepath.Join(r.dir, name), []byte(text), 0o644); err != nil {
+	r.data = r.path("data")
+	kit, _ := filepath.Rel(r.dir, registry.KitFolder(r.data, testRef))
+	r.write(kit+"/"+registry.PublishedFile, `{"reference":"`+testRef+`","type":"coder","version":"1.2.0","hermes":"`+testHermes+`","format":2}`)
+	r.write(kit+"/services.json", `{"services":[
+ {"name":"model","prompt":"Model API key","required":true,"env":"MODEL_API_KEY","hosts":["api.example.com"]},
+ {"name":"slack-bot","prompt":"Slack bot token","required":true,"slack":true,"env":"SLACK_BOT_TOKEN","hosts":["slack.com","files.slack.com"]},
+ {"name":"slack-app","prompt":"Slack app token","required":true,"slack":true,"env":"SLACK_APP_TOKEN","hosts":["slack.com"]}]}`)
+	r.write(kit+"/slack-app-manifest.json", `{"oauth_config":{"scopes":{"bot":["chat:write","im:history"]}}}`)
+	r.write(kit+"/tools/seed-check.py", "# kit seed rules\n")
+	r.write(kit+"/tools/setup.py", "# kit setup\n")
+	r.write(kit+"/files/home/.hermes/config.yaml", "model: x\n")
+	r.write("data/agents/ada/files/home/.hermes/.env", "SLACK_MANAGER=U0EEEEEEEE\nSLACK_HOME_CHANNEL=C0DDDDDDDD\nSLACK_ALLOWED_USERS=U0EEEEEEEE\n")
+	r.write("data/agents/ada/files/home/.hermes/SOUL.md", "I am Ada.\n")
+	r.write("data/agents/ada/slack.env", "SLACK_WORKSPACE=T0AAAAAAAA\n")
+	r.record(registry.Record{Reference: testRef, Type: "coder", Version: "1.2.0", CreatedAt: "2026-01-02T03:04:05Z", DisplayName: "Ada",
+		CPUs: 2, MemoryGiB: 4, RootGiB: 20, DockerGiB: 5, Services: []string{"model", "slack-bot", "slack-app"}})
+}
+
+func (r *rig) record(rec registry.Record) {
+	r.t.Helper()
+	if err := registry.WriteRecord(filepath.Join(r.data, "agents", "ada"), rec); err != nil {
 		r.t.Fatal(err)
 	}
 }
 
-func (r *rig) call(line string) {
-	f, _ := os.OpenFile(filepath.Join(r.dir, "calls"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	fmt.Fprintln(f, line)
-	f.Close()
+func (r *rig) readKit() *Kit {
+	r.t.Helper()
+	kit, err := ReadKit(r.reg, "ada")
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return kit
 }
 
-func (r *rig) calls() string {
-	data, _ := os.ReadFile(filepath.Join(r.dir, "calls"))
-	return string(data)
-}
-
-// testHermes is the Hermes version the rig's workload dockerfile names.
-const testHermes = "0.9.7"
-
-// kits writes a v3 workload kit (kits/coder) with Slack and both kit tools, and the agent ada
-// (agents/ada), a mixin on it.
-func (r *rig) kits() string {
-	root := filepath.Join(r.dir, "kits")
-	r.write("kits/kits/coder/coder.yaml", "# syntax=docker/sandbox-kit:3\nschemaVersion: \"3\"\nkind: workload\nversion: 1.0.0\nprovides: [\"coder@1.0.0\"]\n")
-	r.write("kits/kits/coder/coder.dockerfile", realHermes)
-	r.write("kits/kits/coder/.dockerignore", "**/__pycache__\n")
-	r.write("kits/kits/coder/slack.env", "SLACK_WORKSPACE=T0AAAAAAAA\nSLACK_BOUNDARY_PUBLIC=C0BBBBBBBB\nSLACK_BOUNDARY_PRIVATE=C0CCCCCCCC\n")
-	r.write("kits/kits/coder/slack-app-manifest.json", `{"oauth_config":{"scopes":{"bot":["chat:write","im:history"]}}}`)
-	r.write("kits/kits/coder/secrets.json", `{"placeholders":[
- {"service":"slack-bot","env":"SLACK_BOT_TOKEN","hosts":["slack.com"],"placeholder":"sbx-cs-{agent}-slack-bot"},
- {"service":"slack-app","env":"SLACK_APP_TOKEN","hosts":["slack.com"],"placeholder":"sbx-cs-{agent}-slack-app"}]}`)
-	r.write("kits/kits/coder/tools/seed-check.py", "# kit seed rules\n")
-	r.write("kits/kits/coder/tools/setup.py", "# kit setup\n")
-	r.write("kits/kits/coder/files/home/.hermes/config.yaml", "model: x\n")
-	r.write("kits/agents/ada/sbxenv.yaml", "schemaVersion: \"1\"\nname: ada\nagent: coder\nkits:\n  - \"../../kits/coder\"\n  - \".\"\nsandboxOptions:\n  cpus: 2\n  memory: 4g\n")
-	r.write("kits/agents/ada/ada.yaml", "# syntax=docker/sandbox-kit:3\nschemaVersion: \"3\"\nkind: mixin\nversion: 1.0.0\nprovides: [\"ada@1.0.0\"]\nrequires: [\"coder\"]\n")
-	r.write("kits/agents/ada/ada.dockerfile", "COPY files/home/.hermes /home/agent/.hermes\n")
-	r.write("kits/agents/ada/storage.env", "DOCKER_SANDBOXES_ROOT_SIZE=20g\nDOCKER_SANDBOXES_DOCKER_SIZE=5g\n")
-	r.write("kits/agents/ada/.dockerignore", "sbxenv.yaml\nstorage.env\n")
-	r.write("kits/agents/ada/files/home/.hermes/.env", "SLACK_MANAGER=U0EEEEEEEE\nSLACK_HOME_CHANNEL=C0DDDDDDDD\nSLACK_ALLOWED_USERS=U0EEEEEEEE\n")
-	r.write("kits/agents/ada/files/home/.hermes/SOUL.md", "I am Ada.\n")
-	return root
+// withoutSlack makes ada an agent whose kit has no Slack and no tools, with one key.
+func (r *rig) withoutSlack() {
+	r.t.Helper()
+	kit := registry.KitFolder(r.data, testRef)
+	os.RemoveAll(filepath.Join(kit, "tools"))
+	os.Remove(filepath.Join(r.data, "agents/ada/slack.env"))
+	r.write("data/agents/ada/files/home/.hermes/.env", "# written by troupe\n")
+	rec, err := r.reg.Record("ada")
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	rec.Services = []string{"model"}
+	r.record(rec)
+	r.agent.Slack = false
+	r.opts.Kit = r.readKit()
+	r.opts.Secrets.Services, _ = r.reg.Services("ada")
 }
 
 func (r *rig) ciphertexts(store *secret.Store) {
@@ -216,7 +129,7 @@ func (r *rig) ciphertexts(store *secret.Store) {
 }
 
 func (r *rig) run() error {
-	return r.agent.Recreate(context.Background(), r.opts)
+	return r.agent.Recreate(r.ctx, r.opts)
 }
 
 func (r *rig) current(name string) string {
@@ -232,18 +145,10 @@ func (r *rig) completed() []string {
 	return names
 }
 
-// order fails unless each line appears in calls, in this order.
-func (r *rig) order(lines ...string) {
-	r.t.Helper()
-	calls := r.calls()
-	at := 0
-	for _, line := range lines {
-		i := strings.Index(calls[at:], line)
-		if i < 0 {
-			r.t.Fatalf("missing or out of order: %q\ncalls:\n%s", line, calls)
-		}
-		at += i + len(line)
-	}
+// stuck makes the VM survive its unit's stop and msb's: a run then fails before any removal.
+func (r *rig) stuck() {
+	r.write("survives-stops", "2")
+	r.agent.Timing.StopWait = time.Millisecond
 }
 
 func TestRecreateRunsEveryStepInOrder(t *testing.T) {
@@ -251,23 +156,23 @@ func TestRecreateRunsEveryStepInOrder(t *testing.T) {
 	if err := r.run(); err != nil {
 		t.Fatalf("%v\n%s%s\ncalls:\n%s", err, r.out.String(), r.err.String(), r.calls())
 	}
-	r.order("systemctl stop collector.timer", "sbx env plan "+r.opts.Kit.sbxenv,
-		"docker build coder -f coder.yaml --output type=cacheonly", "docker build ada -f ada.yaml --output type=cacheonly",
-		"job kit seed-check.py validate", "job drain",
-		"systemctl stop hermes-gateway@ada.service", "job gateway-stopped", "sbx stop", "sbx rm",
-		"created with 20g", "holder start", "job fresh", "job kit seed-check.py check",
-		"sbx secret set-custom", "job slack setup", "job kit setup.py run",
-		"systemctl enable hermes-gateway@ada.service", "systemctl start hermes-gateway@ada.service",
-		"job ready --platform slack", "holder stop", "systemctl start collector.timer")
-	if !strings.Contains(r.calls(), "job kit seed-check.py validate") {
-		t.Fatal("the kit's seed rules did not run in the old VM before removal")
-	}
-	// A local kit is built from its source, and the line says so.
-	if !strings.Contains(r.out.String(), "Ada creation: Building the image and creating the new VM from the kits.") {
-		t.Fatalf("output:\n%s", r.out.String())
-	}
-	if strings.Index(r.calls(), "job kit seed-check.py validate") > strings.Index(r.calls(), "sbx stop") {
+	r.order("systemctl stop collector.timer", "docker build cacheonly", "job kit seed-check.py validate", "job drain",
+		"systemctl stop hermes-vm@ada.service", "msb stop --timeout 100 ada", "msb remove --force ada",
+		"docker build load troupe.local/ada:vm", "docker save troupe.local/ada:vm", "msb load", "docker image rm troupe.local/ada:vm",
+		"msb create troupe.local/ada:vm", "systemctl start hermes-vm@ada.service", "job issuer ghcr.io",
+		"job fresh", "job kit seed-check.py check", "job slack setup", "job kit setup.py run",
+		"systemctl enable hermes-vm@ada.service", "guest systemctl enable --now hermes-gateway.service",
+		"job ready --platform slack", "systemctl start collector.timer")
+	// The kit's seed rules run in the old VM while it still runs, the image is built from the
+	// pinned kit with the agent's own files as its second context.
+	if strings.Index(r.calls(), "job kit seed-check.py validate") > strings.Index(r.calls(), "systemctl stop hermes-vm@") {
 		t.Fatal("the kit's seed rules ran after the VM was stopped")
+	}
+	if got, want := r.read("build"), "FROM "+testRef+" files="+filepath.Join(r.data, "agents/ada/files")+"\n"; got != want {
+		t.Fatalf("build %q, want %q", got, want)
+	}
+	if !strings.Contains(r.out.String(), "Ada creation: Building Ada's VM image from its kit and creating the VM.") {
+		t.Fatalf("output:\n%s", r.out.String())
 	}
 	done := r.completed()
 	if len(done) != 1 {
@@ -284,76 +189,141 @@ func TestRecreateRunsEveryStepInOrder(t *testing.T) {
 	if !strings.Contains(r.out.String(), "Ada reset: ok") {
 		t.Fatalf("output:\n%s", r.out.String())
 	}
+	if strings.Contains(r.calls(), "BOOTED") {
+		t.Fatalf("an exec booted a stopped VM:\n%s", r.calls())
+	}
 }
 
-func TestFailureBeforeRemovalStartsTheOldGatewayAgain(t *testing.T) {
+// The keys reach msb create in its environment only, with its temporary files in memory: never
+// as arguments, in the log or in the output.
+func TestTheKeysReachTheCreationInItsEnvironmentOnly(t *testing.T) {
 	r := newRig(t)
-	r.write("fail-stop", "")
-	r.agent.Timing.StopWait = time.Millisecond
-	err := r.run()
-	if err == nil {
-		t.Fatal("passed")
+	if err := r.run(); err != nil {
+		t.Fatalf("%v\n%s", err, r.calls())
 	}
-	if strings.Contains(r.calls(), "sbx rm") || strings.Contains(r.calls(), "sbx env create") {
+	if !r.has("created with keys: MODEL_API_KEY SLACK_BOT_TOKEN SLACK_APP_TOKEN tmp=/dev/shm") {
+		t.Fatalf("calls:\n%s", r.calls())
+	}
+	logs, _ := filepath.Glob(filepath.Join(r.agent.State, "ada", "reseed", "completed", "*", "native.log"))
+	if len(logs) != 1 {
+		t.Fatalf("logs %v", logs)
+	}
+	log, _ := os.ReadFile(logs[0])
+	if !bytes.Contains(log, []byte("create")) {
+		t.Fatalf("the log does not show the creation:\n%s", log)
+	}
+	for where, text := range map[string]string{"calls": r.calls(), "log": string(log), "output": r.out.String() + r.err.String()} {
+		if strings.Contains(text, plantedKey) {
+			t.Fatalf("a key is in the %s", where)
+		}
+	}
+}
+
+// The image archive is as large as the kit and holds the agent's seeds: no folder ever lists it,
+// so nothing of it outlives the run, and Docker's copy of the image is removed. A reset --check
+// running beside another run finds nothing of that run's to delete.
+func TestTheImageArchiveIsNeverListedAndDockerKeepsNoImage(t *testing.T) {
+	for _, fail := range []string{"", "fail-save", "fail-load"} {
+		r := newRig(t)
+		scratch := filepath.Dir(msb.Home())
+		other := filepath.Join(os.Getenv("HOME"), ".local/state/troupe/ada/vm-image-of-another-run")
+		os.MkdirAll(other, 0o700)
+		if fail != "" {
+			r.write(fail, "")
+		}
+		// The fake docker lists the scratch folder while it writes the archive.
+		r.write("scratch", scratch)
+		if err := r.run(); (err == nil) != (fail == "") {
+			t.Fatalf("%s: err %v", fail, err)
+		}
+		if fail == "" && r.read("loaded") != "image\n" {
+			t.Fatalf("msb loaded %q, not the saved archive", r.read("loaded"))
+		}
+		if listed := r.read("listed"); strings.Contains(listed, "scratch-") {
+			t.Fatalf("the archive is listed while it is written:\n%s", listed)
+		}
+		if !r.has("docker image rm troupe.local/ada:vm") {
+			t.Fatalf("%s: Docker kept the image:\n%s", fail, r.calls())
+		}
+		if _, err := os.Stat(other); err != nil {
+			t.Fatal("deleted a folder that is not this run's")
+		}
+	}
+}
+
+func TestFailureBeforeRemovalStartsTheOldVMAgain(t *testing.T) {
+	r := newRig(t)
+	r.stuck()
+	err := r.run()
+	if failureClass(err) != "vm_still_running" {
+		t.Fatalf("err %v", err)
+	}
+	if strings.Contains(r.calls(), "msb remove") || strings.Contains(r.calls(), "msb create") {
 		t.Fatalf("removed or created after a failed stop:\n%s", r.calls())
 	}
-	r.order("systemctl stop hermes-gateway@ada.service", "job drain cancel", "systemctl start hermes-gateway@ada.service",
-		"systemctl start collector.timer")
+	r.order("systemctl stop hermes-vm@ada.service", "systemctl start hermes-vm@ada.service", "systemctl start collector.timer")
+	if !strings.Contains(r.out.String(), "Nothing was removed") {
+		t.Fatalf("output:\n%s", r.out.String())
+	}
 }
 
 func TestFailureAfterRemovalNeverRestoresAndResumes(t *testing.T) {
 	r := newRig(t)
 	r.write("fail-create", "")
-	if err := r.run(); err == nil {
-		t.Fatal("passed")
+	if err := r.run(); failureClass(err) != "vm_create_failed" {
+		t.Fatalf("err %v", err)
 	}
-	if strings.Contains(r.calls(), "systemctl start hermes-gateway") {
-		t.Fatalf("restarted a gateway after removal:\n%s", r.calls())
+	if strings.Contains(r.calls(), "systemctl start hermes-vm@") {
+		t.Fatalf("started a unit after removal:\n%s", r.calls())
 	}
 	if _, err := os.Stat(r.current("removed.json")); err != nil {
 		t.Fatal("the removal receipt is missing")
 	}
 	// Fixed and run again: no second drain or removal, the creation resumes and finishes.
-	os.Remove(filepath.Join(r.dir, "fail-create"))
-	os.Remove(filepath.Join(r.dir, "calls"))
+	r.remove("fail-create")
+	r.remove("calls")
 	if err := r.run(); err != nil {
 		t.Fatalf("resume: %v\n%s", err, r.calls())
 	}
-	if strings.Contains(r.calls(), "job drain") || strings.Contains(r.calls(), "sbx rm") {
+	if strings.Contains(r.calls(), "job drain") || strings.Contains(r.calls(), "msb remove") {
 		t.Fatalf("the resumed run drained or removed again:\n%s", r.calls())
 	}
-	r.order("created with 20g", "job fresh", "systemctl start hermes-gateway@ada.service")
+	r.order("created with keys", "job fresh", "guest systemctl enable --now hermes-gateway.service")
 }
 
-func TestResumeAfterFreshChecksSkipsThem(t *testing.T) {
+// A VM whose creation did not reach its first start is not kept: the resumed run removes it
+// and builds it again, so the fresh checks see a VM nothing has run in.
+func TestResumeBeforeTheFirstStartBuildsTheVMAgain(t *testing.T) {
 	r := newRig(t)
 	r.write("fail-slack-setup", "")
-	if err := r.run(); err == nil {
-		t.Fatal("passed")
+	if err := r.run(); failureClass(err) != "planted_failure" {
+		t.Fatalf("err %v", err)
 	}
-	os.Remove(filepath.Join(r.dir, "fail-slack-setup"))
-	os.Remove(filepath.Join(r.dir, "calls"))
+	r.remove("fail-slack-setup")
+	r.remove("calls")
 	if err := r.run(); err != nil {
 		t.Fatalf("resume: %v\n%s", err, r.calls())
 	}
-	if strings.Contains(r.calls(), "job fresh") || strings.Contains(r.calls(), "sbx env create") {
-		t.Fatalf("the resumed run repeated finished steps:\n%s", r.calls())
+	if strings.Contains(r.calls(), "job drain") {
+		t.Fatalf("the resumed run drained the unfinished VM:\n%s", r.calls())
 	}
-	r.order("job slack setup", "systemctl start hermes-gateway@ada.service")
+	r.order("systemctl stop hermes-vm@ada.service", "msb remove --force ada", "created with keys", "job fresh", "job slack setup",
+		"guest systemctl enable --now hermes-gateway.service")
+	if vms := r.read("vms"); !strings.Contains(vms, "ada new-2 Running") || strings.Contains(vms, "new-1") {
+		t.Fatalf("vms:\n%s", vms)
+	}
 }
 
 func TestChangedIdentityBeforeRemovalIsRefused(t *testing.T) {
 	r := newRig(t)
-	r.agent.Timing.StopWait = time.Millisecond
-	r.write("fail-stop", "") // stop the first run after its preflight
+	r.stuck() // stop the first run after its preflight
 	r.run()
-	os.Remove(filepath.Join(r.dir, "fail-stop"))
-	r.write("inventory.json", `[{"name":"ada","id":"someone-else","status":"running"}]`)
-	os.Remove(filepath.Join(r.dir, "calls"))
+	r.vms("ada someone-else Running")
+	r.remove("calls")
 	if err := r.run(); err == nil || !strings.Contains(err.Error(), "unexpected_vm_identity") {
 		t.Fatalf("err %v", err)
 	}
-	if strings.Contains(r.calls(), "sbx rm") || strings.Contains(r.calls(), "sbx stop") {
+	if strings.Contains(r.calls(), "msb remove") || strings.Contains(r.calls(), "msb stop") || strings.Contains(r.calls(), "systemctl stop hermes-vm@") {
 		t.Fatalf("acted on another VM:\n%s", r.calls())
 	}
 }
@@ -362,12 +332,8 @@ func TestChangedSeedsAreRefused(t *testing.T) {
 	r := newRig(t)
 	r.write("fail-create", "")
 	r.run()
-	r.write("kits/agents/ada/files/home/.hermes/SOUL.md", "I am someone else.\n")
-	kit, err := ReadKit(registry.Registry{Root: filepath.Join(r.dir, "kits")}, "ada")
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.opts.Kit = kit
+	r.write("data/agents/ada/files/home/.hermes/SOUL.md", "I am someone else.\n")
+	r.opts.Kit = r.readKit()
 	if err := r.run(); err == nil || !strings.Contains(err.Error(), "seeds_changed") {
 		t.Fatalf("err %v", err)
 	}
@@ -375,70 +341,125 @@ func TestChangedSeedsAreRefused(t *testing.T) {
 
 func TestCreate(t *testing.T) {
 	r := newRig(t)
-	r.write("inventory.json", `[]`)
-	r.write("active", "inactive\n")
-	r.write("mainpid", "0\n")
+	r.vms("grace g Stopped")
+	r.write("unit-hermes-vm@ada.service", "inactive\n")
 	r.opts.Create = true
 	if err := r.run(); err != nil {
 		t.Fatalf("%v\n%s", err, r.calls())
 	}
-	if strings.Contains(r.calls(), "job drain") || strings.Contains(r.calls(), "sbx rm") || strings.Contains(r.calls(), "seed-check.py validate") {
-		t.Fatalf("a creation acted on a VM that does not exist:\n%s", r.calls())
+	// A creation has no old VM to protect: no drain, removal, seed rules in an old VM or build
+	// into the cache before the one that makes the image.
+	for _, step := range []string{"job drain", "msb remove", "seed-check.py validate", "docker build cacheonly"} {
+		if strings.Contains(r.calls(), step) {
+			t.Fatalf("a creation ran %q:\n%s", step, r.calls())
+		}
 	}
-	r.order("created with 20g", "job fresh", "systemctl start hermes-gateway@ada.service")
-	// The agent now existed: a second creation is refused, and so is recreating an existing VM.
+	r.order("docker build load", "created with keys", "systemctl start hermes-vm@ada.service", "job fresh",
+		"guest systemctl enable --now hermes-gateway.service")
+	if !strings.Contains(r.out.String(), "Ada create: started. Creating Ada's VM from its kit and seeds.") {
+		t.Fatalf("output:\n%s", r.out.String())
+	}
+	// The agent now existed: a second creation is refused, and so is creating over an existing VM.
 	if err := r.run(); err == nil || !strings.Contains(err.Error(), "create_refused_agent_existed_before") {
 		t.Fatalf("second create: %v", err)
 	}
 	r2 := newRig(t)
 	r2.opts.Create = true
-	if err := r2.run(); err == nil || !strings.Contains(err.Error(), "create_refused_sandbox_exists") {
+	if err := r2.run(); err == nil || !strings.Contains(err.Error(), "create_refused_vm_exists") {
 		t.Fatalf("create over an existing VM: %v", err)
+	}
+	if strings.Contains(r2.calls(), "msb remove") || strings.Contains(r2.calls(), "msb create") {
+		t.Fatalf("acted on the existing VM:\n%s", r2.calls())
 	}
 }
 
-func TestUnwiredPlaceholderStopsBeforeTheFirstStart(t *testing.T) {
+// An agent whose kit has no Slack and no tools is created without them, and its gateway is
+// ready without Slack.
+func TestCreateAnAgentWithoutSlack(t *testing.T) {
 	r := newRig(t)
-	// A stray global-looking record for the bot token: wiring must refuse, not paper over it.
-	r.write("records.json", `{"secrets":[{"scope":"ada","type":"service","name":"venice"}],"custom_secrets":[{"env":"SLACK_BOT_TOKEN","scope":"(global)","placeholder":"x"}]}`)
-	if err := r.run(); err == nil || !strings.Contains(err.Error(), "unexpected_sandbox_record") {
+	r.withoutSlack()
+	r.vms()
+	r.write("unit-hermes-vm@ada.service", "inactive\n")
+	if kit := r.opts.Kit; kit.Reference != testRef || kit.Hermes != testHermes || kit.Slack != nil || kit.Setup != nil || kit.SeedCheck != nil {
+		t.Fatalf("kit %+v", kit)
+	}
+	r.opts.Create = true
+	if err := r.run(); err != nil {
+		t.Fatalf("%v\n%s", err, r.calls())
+	}
+	if strings.Contains(r.calls(), "job slack") || strings.Contains(r.calls(), "job kit") || strings.Contains(r.calls(), "--platform") {
+		t.Fatalf("calls:\n%s", r.calls())
+	}
+	r.order("created with keys: MODEL_API_KEY tmp=", "job fresh", "job ready")
+}
+
+// A Slack kit whose agent has no key for both Slack tokens stops before its first start.
+func TestASlackAgentWithoutBothTokensStopsBeforeTheFirstStart(t *testing.T) {
+	r := newRig(t)
+	r.opts.Secrets.Services = r.opts.Secrets.Services[:2]
+	if err := r.run(); failureClass(err) != "slack_tokens_not_among_the_agents_keys" {
 		t.Fatalf("err %v", err)
 	}
-	if strings.Contains(r.calls(), "systemctl start hermes-gateway") {
-		t.Fatalf("started with an unexpected record:\n%s", r.calls())
+	if strings.Contains(r.calls(), "guest systemctl enable") || strings.Contains(r.calls(), "job slack") {
+		t.Fatalf("started, or asked Slack, without both tokens:\n%s", r.calls())
+	}
+}
+
+// An msb without the catch-all TLS bypass inspects every host with its own authority: the new
+// VM is refused before anything is set up in it. A kit with a key for the probe's host is not
+// asked, as the answer would prove nothing.
+func TestAnMsbThatInspectsEveryHostIsRefused(t *testing.T) {
+	r := newRig(t)
+	r.write("answer-issuer", `{"status": "passed", "organization": "Microsandbox"}`)
+	if err := r.run(); !strings.HasPrefix(failureClass(err), "msb_inspects_every_host") {
+		t.Fatalf("err %v", err)
+	}
+	if strings.Contains(r.calls(), "job fresh") || strings.Contains(r.calls(), "guest systemctl enable") {
+		t.Fatalf("went on in a VM whose TLS is inspected:\n%s", r.calls())
+	}
+	r = newRig(t)
+	r.write("fail-issuer", "")
+	if err := r.run(); !strings.HasPrefix(failureClass(err), "tls_scope_unproven") {
+		t.Fatalf("err %v", err)
+	}
+	r = newRig(t)
+	r.write("answer-issuer", `{"status": "passed", "organization": "Microsandbox"}`)
+	r.opts.Secrets.Services[0].Hosts = []string{"ghcr.io"}
+	if err := r.run(); err != nil || strings.Contains(r.calls(), "job issuer") {
+		t.Fatalf("err %v\n%s", err, r.calls())
 	}
 }
 
 func TestGenericSeedChecks(t *testing.T) {
 	r := newRig(t)
-	root := filepath.Join(r.dir, "kits")
 	for name, plant := range map[string][2]string{
-		"slack id in soul":       {"kits/agents/ada/files/home/.hermes/SOUL.md", "Post in C0DDDDDDDD.\n"},
-		"home is a boundary":     {"kits/agents/ada/files/home/.hermes/.env", "SLACK_MANAGER=U0EEEEEEEE\nSLACK_HOME_CHANNEL=C0BBBBBBBB\nSLACK_ALLOWED_USERS=U0EEEEEEEE\n"},
-		"home is another member": {"kits/agents/ada/files/home/.hermes/.env", "SLACK_MANAGER=U0EEEEEEEE\nSLACK_HOME_CHANNEL=U0FFFFFFFF\nSLACK_ALLOWED_USERS=U0EEEEEEEE,U0FFFFFFFF\n"},
-		"wide allowlist":         {"kits/agents/ada/files/home/.hermes/.env", "SLACK_MANAGER=U0EEEEEEEE\nSLACK_HOME_CHANNEL=C0DDDDDDDD\nSLACK_ALLOWED_USERS=*\n"},
-		"no manager":             {"kits/agents/ada/files/home/.hermes/.env", "SLACK_HOME_CHANNEL=C0DDDDDDDD\nSLACK_ALLOWED_USERS=U0EEEEEEEE\n"},
-		"manager not allowed":    {"kits/agents/ada/files/home/.hermes/.env", "SLACK_MANAGER=U0EEEEEEEE\nSLACK_HOME_CHANNEL=C0DDDDDDDD\nSLACK_ALLOWED_USERS=U0FFFFFFFF\n"},
-		"repeated key":           {"kits/agents/ada/files/home/.hermes/.env", "SLACK_MANAGER=U0EEEEEEEE\nSLACK_HOME_CHANNEL=C0DDDDDDDD\nSLACK_HOME_CHANNEL=C0DDDDDDDD\nSLACK_ALLOWED_USERS=U0EEEEEEEE\n"},
-		"overlap":                {"kits/agents/ada/files/home/.hermes/config.yaml", "model: y\n"},
+		"slack id in soul":       {"data/agents/ada/files/home/.hermes/SOUL.md", "Post in C0DDDDDDDD.\n"},
+		"home is a boundary":     {"data/agents/ada/files/home/.hermes/.env", "SLACK_MANAGER=U0EEEEEEEE\nSLACK_HOME_CHANNEL=C0BBBBBBBB\nSLACK_ALLOWED_USERS=U0EEEEEEEE\n"},
+		"home is another member": {"data/agents/ada/files/home/.hermes/.env", "SLACK_MANAGER=U0EEEEEEEE\nSLACK_HOME_CHANNEL=U0FFFFFFFF\nSLACK_ALLOWED_USERS=U0EEEEEEEE,U0FFFFFFFF\n"},
+		"wide allowlist":         {"data/agents/ada/files/home/.hermes/.env", "SLACK_MANAGER=U0EEEEEEEE\nSLACK_HOME_CHANNEL=C0DDDDDDDD\nSLACK_ALLOWED_USERS=*\n"},
+		"no manager":             {"data/agents/ada/files/home/.hermes/.env", "SLACK_HOME_CHANNEL=C0DDDDDDDD\nSLACK_ALLOWED_USERS=U0EEEEEEEE\n"},
+		"manager not allowed":    {"data/agents/ada/files/home/.hermes/.env", "SLACK_MANAGER=U0EEEEEEEE\nSLACK_HOME_CHANNEL=C0DDDDDDDD\nSLACK_ALLOWED_USERS=U0FFFFFFFF\n"},
+		"repeated key":           {"data/agents/ada/files/home/.hermes/.env", "SLACK_MANAGER=U0EEEEEEEE\nSLACK_HOME_CHANNEL=C0DDDDDDDD\nSLACK_HOME_CHANNEL=C0DDDDDDDD\nSLACK_ALLOWED_USERS=U0EEEEEEEE\n"},
+		"overlap":                {"data/agents/ada/files/home/.hermes/config.yaml", "model: y\n"},
+		"a malformed workspace":  {"data/agents/ada/slack.env", "SLACK_WORKSPACE=nope\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			before, _ := os.ReadFile(filepath.Join(r.dir, plant[0]))
+			before, _ := os.ReadFile(r.path(plant[0]))
 			r.write(plant[0], plant[1])
 			defer func() {
 				if before == nil {
-					os.Remove(filepath.Join(r.dir, plant[0]))
+					r.remove(plant[0])
 				} else {
-					os.WriteFile(filepath.Join(r.dir, plant[0]), before, 0o644)
+					os.WriteFile(r.path(plant[0]), before, 0o644)
 				}
 			}()
-			if _, err := ReadKit(registry.Registry{Root: root}, "ada"); err == nil {
+			if _, err := ReadKit(r.reg, "ada"); err == nil {
 				t.Fatal("accepted")
 			}
 		})
 	}
 	// The negative control: the untouched kit passes.
-	if _, err := ReadKit(registry.Registry{Root: root}, "ada"); err != nil {
+	if _, err := ReadKit(r.reg, "ada"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -454,171 +475,210 @@ func TestAnOpenReplacementBlocksARecreate(t *testing.T) {
 	}
 }
 
-// A VM whose process is still alive after sbx stop is never removed.
+// A VM whose process is still alive after its stop is never removed.
 func TestARunningVMIsNeverRemoved(t *testing.T) {
 	r := newRig(t)
 	r.agent.Timing.StopWait = time.Millisecond
-	task := filepath.Join(r.dir, "sandboxd/containerd/state/io.containerd.runtime.v2.task/docker/t1")
-	os.MkdirAll(task, 0o755)
-	os.WriteFile(filepath.Join(task, "config.json"), []byte(`{"hostname":"ada"}`), 0o644)
-	os.WriteFile(filepath.Join(task, "shim.pid"), []byte(fmt.Sprint(os.Getpid())), 0o644)
+	r.vmProcess()
 	if err := r.run(); err == nil || !strings.Contains(err.Error(), "vm_still_running") {
 		t.Fatalf("err %v", err)
 	}
-	if strings.Contains(r.calls(), "sbx rm") {
+	if strings.Contains(r.calls(), "msb remove") {
 		t.Fatalf("removed a running VM:\n%s", r.calls())
 	}
 }
 
-// A VM that vanished without this run's removal receipt is never replaced by a new one.
-func TestAMissingVMNeedsTheRemovalReceipt(t *testing.T) {
-	r := newRig(t)
-	r.agent.Timing.StopWait = time.Millisecond
-	r.write("fail-stop", "")
-	r.run() // authorized the removal, then failed to stop the VM
-	r.write("inventory.json", `[]`)
-	os.Remove(filepath.Join(r.dir, "calls"))
-	if err := r.run(); err == nil || !strings.Contains(err.Error(), "removal_receipt_missing") {
-		t.Fatalf("err %v", err)
-	}
-	if strings.Contains(r.calls(), "sbx env create") {
-		t.Fatalf("created a VM:\n%s", r.calls())
+// A run stopped between msb's removal and its receipt has authorized the removal and finds no
+// VM: the next run records the removal and goes on. Without the authorization a missing VM is
+// never replaced.
+func TestARemovalCutOffBeforeItsReceiptIsRecordedByTheNextRun(t *testing.T) {
+	for _, interrupted := range []string{"a Ctrl+C in the wait", "a removal that fails after removing"} {
+		t.Run(interrupted, func(t *testing.T) {
+			r := newRig(t)
+			if strings.HasPrefix(interrupted, "a Ctrl+C") {
+				r.interruptAt("msb remove")
+				if err := r.run(); err != ErrInterrupted {
+					t.Fatalf("err %v", err)
+				}
+				if _, err := os.Stat(r.current("removed.json")); err == nil || strings.Contains(r.read("vms"), "ada") {
+					t.Fatal("not the window between the removal and its receipt")
+				}
+				r.uninterrupted()
+			} else {
+				r.write("remove-reports-failure", "")
+			}
+			if err := r.run(); err != nil {
+				t.Fatalf("%v\n%s", err, r.calls())
+			}
+			if strings.Count(r.calls(), "msb remove") != 1 || !strings.Contains(r.read("vms"), "ada new-1 Running") {
+				t.Fatalf("calls:\n%s", r.calls())
+			}
+		})
 	}
 }
 
-// stopped makes ada's VM stopped with its gateway down, as troupe stop leaves it.
-func (r *rig) stopped(other string) {
-	r.write("inventory.json", fmt.Sprintf(`[{"name":"ada","id":"old","status":"stopped"},{"name":"grace","id":"g","status":%q}]`, other))
-	r.write("active", "inactive\n")
-	r.write("mainpid", "0\n")
+func TestAMissingVMWithoutAnAuthorizedRemovalIsNeverReplaced(t *testing.T) {
+	r := newRig(t)
+	r.write("fail-create", "")
+	r.run()
+	os.Remove(r.current("removal-authorized.json"))
+	r.remove("fail-create")
+	r.remove("calls")
+	if err := r.run(); failureClass(err) != "removal_not_authorized" || strings.Contains(r.calls(), "msb create") {
+		t.Fatalf("err %v calls:\n%s", err, r.calls())
+	}
+}
+
+// A run stopped after msb create and before the receipt that names the VM leaves no VM when it
+// can still clean up; one that could not (a kill) leaves a VM the next run knows as its own,
+// removes and creates again. A reset and a move alike.
+func TestACreationCutOffBeforeItsReceiptResumes(t *testing.T) {
+	for _, kind := range []string{"reset", "move"} {
+		for _, killed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s killed=%v", kind, killed), func(t *testing.T) {
+				r := newMigrateRig(t)
+				run, receipt := r.run, r.current
+				if kind == "move" {
+					run, receipt = r.migrate, r.migration
+				}
+				r.write("ls-fails-after-create", "")
+				if killed {
+					r.write("fail-second-remove", "") // the cleanup never ran
+				}
+				if err := run(); failureClass(err) != "new_identity_invalid" {
+					t.Fatalf("err %v", err)
+				}
+				if left := strings.Contains(r.read("vms"), "ada new-1"); left != killed {
+					t.Fatalf("a VM is left: %v\n%s", left, r.calls())
+				}
+				if _, err := os.Stat(receipt("cutover.json")); err == nil {
+					t.Fatal("the VM was recorded; not the window under test")
+				}
+				r.remove("ls-fails-after-create")
+				r.remove("fail-second-remove")
+				if err := run(); err != nil {
+					t.Fatalf("resume: %v\n%s", err, r.calls())
+				}
+				if !strings.Contains(r.read("vms"), "ada new-2 Running") || strings.TrimSpace(r.read("unit-hermes-vm@ada.service")) != "active" {
+					t.Fatalf("vms %s\n%s", r.read("vms"), r.calls())
+				}
+			})
+		}
+	}
+}
+
+// A new VM that vanished before its gateway ever ran held nothing: it is created again.
+func TestANewVMGoneBeforeItsFirstStartIsCreatedAgain(t *testing.T) {
+	r := newRig(t)
+	r.write("fail-slack-setup", "")
+	r.run()
+	r.remove("fail-slack-setup")
+	r.vms("grace g Stopped")
+	r.write("unit-hermes-vm@ada.service", "inactive\n")
+	if err := r.run(); err != nil {
+		t.Fatalf("%v\n%s", err, r.calls())
+	}
 }
 
 // Recreating a stopped agent never execs into its old VM (an exec would boot it).
 func TestAStoppedAgentIsRecreatedWithoutBootingIt(t *testing.T) {
 	r := newRig(t)
-	r.stopped("stopped")
+	r.stopped()
 	if err := r.run(); err != nil {
 		t.Fatalf("%v\n%s", err, r.calls())
 	}
-	before := r.calls()[:strings.Index(r.calls(), "sbx rm")]
-	if strings.Contains(before, "job") {
+	before := r.calls()[:strings.Index(r.calls(), "msb remove")]
+	if strings.Contains(before, "job") || strings.Contains(before, "guest") || strings.Contains(r.calls(), "BOOTED") {
 		t.Fatalf("exec into the stopped VM before its removal:\n%s", before)
 	}
-	r.order("sbx rm", "created with 20g", "job fresh")
+	r.order("msb remove", "created with keys", "job fresh")
 }
 
-// A failure before removal never starts a gateway that was stopped before the recreate: the
-// recovery restores only what the run itself stopped (it would boot the VM, past capacity).
+// A failure before removal never starts a VM that was stopped before the recreate: the
+// recovery restores only what the run itself stopped.
 func TestFailureBeforeRemovalLeavesAStoppedAgentStopped(t *testing.T) {
 	r := newRig(t)
-	r.stopped("stopped")
-	r.write("fail-rm", "")
-	if err := r.run(); err == nil {
-		t.Fatal("passed")
+	r.stopped()
+	r.write("fail-remove", "")
+	if err := r.run(); failureClass(err) != "removal_failed" {
+		t.Fatalf("err %v", err)
 	}
-	if !strings.Contains(r.calls(), "sbx rm") {
-		t.Fatalf("never reached the removal:\n%s", r.calls())
-	}
-	if strings.Contains(r.calls(), "systemctl start hermes-gateway") {
-		t.Fatalf("started the stopped agent's gateway:\n%s", r.calls())
+	if strings.Contains(r.calls(), "systemctl start hermes-vm@") || strings.Contains(r.calls(), "BOOTED") {
+		t.Fatalf("started the stopped agent's VM:\n%s", r.calls())
 	}
 }
 
-// A resumed run decides from the gateway as it is now, not from the first run's receipt: started
-// by the operator in between, it is started again when the resumed run fails.
-func TestResumedRunRestartsAGatewayStartedInBetween(t *testing.T) {
+// A resumed run decides from the unit as it is now, not from the first run's receipt: started
+// by the operator in between, the agent is started again when the resumed run fails.
+func TestResumedRunRestartsAnAgentStartedInBetween(t *testing.T) {
 	r := newRig(t)
-	r.stopped("stopped")
-	r.write("fail-rm", "")
+	r.stopped()
+	r.write("fail-remove", "")
 	if err := r.run(); err == nil {
 		t.Fatal("passed")
 	}
 	// The operator starts the agent; the next run resumes the same transaction.
-	r.write("inventory.json", `[{"name":"ada","id":"old","status":"running"},{"name":"grace","id":"g","status":"stopped"}]`)
-	r.write("active", "active\n")
-	r.write("mainpid", "4242\n")
-	os.Remove(filepath.Join(r.dir, "calls"))
+	r.vms("ada old Running", "grace g Stopped")
+	r.write("unit-hermes-vm@ada.service", "active\n")
+	r.remove("calls")
 	if err := r.run(); err == nil {
 		t.Fatal("passed")
 	}
-	r.order("systemctl stop hermes-gateway@ada.service", "sbx rm", "systemctl start hermes-gateway@ada.service")
+	r.order("systemctl stop hermes-vm@ada.service", "msb remove", "systemctl start hermes-vm@ada.service")
 }
 
-// A gateway systemd is restarting (activating, no main PID yet) is up: recovery starts it again.
-func TestARestartingGatewayCountsAsUp(t *testing.T) {
+// A unit systemd is starting again (activating) is up: recovery starts it again.
+func TestARestartingUnitCountsAsUp(t *testing.T) {
 	r := newRig(t)
-	r.write("active", "activating\n")
-	r.write("mainpid", "0\n")
-	r.write("fail-rm", "")
+	r.write("unit-hermes-vm@ada.service", "activating\n")
+	r.write("fail-remove", "")
 	if err := r.run(); err == nil {
 		t.Fatal("passed")
 	}
-	r.order("systemctl stop hermes-gateway@ada.service", "sbx rm", "systemctl start hermes-gateway@ada.service")
+	r.order("systemctl stop hermes-vm@ada.service", "msb remove", "systemctl start hermes-vm@ada.service")
 }
 
-// A resumed activation enables the gateway again before starting it: a troupe stop between the
-// attempts disabled it, and the finished agent must start at boot.
-func TestResumedActivationEnablesTheGateway(t *testing.T) {
+// A resumed activation enables the unit and the gateway again before it waits: a troupe stop
+// between the attempts disabled the unit, and the finished agent must start at boot.
+func TestResumedActivationEnablesTheUnitAndTheGateway(t *testing.T) {
 	r := newRig(t)
 	r.write("fail-ready", "")
-	if err := r.run(); err == nil {
-		t.Fatal("passed")
+	if err := r.run(); failureClass(err) != "gateway_not_ready" {
+		t.Fatalf("err %v", err)
 	}
 	if _, err := os.Stat(r.current("activation-attempted.json")); err != nil {
 		t.Fatalf("failed before the activation:\n%s", r.calls())
 	}
-	os.Remove(filepath.Join(r.dir, "fail-ready"))
-	os.Remove(filepath.Join(r.dir, "calls"))
+	r.remove("fail-ready")
+	r.remove("calls")
 	if err := r.run(); err != nil {
 		t.Fatalf("resume: %v\n%s", err, r.calls())
 	}
-	r.order("systemctl enable hermes-gateway@ada.service", "systemctl start hermes-gateway@ada.service")
-}
-
-// A Docker disk size exported in the shell never reaches sbx env create.
-func TestOnlyTheDeclaredDisksReachTheCreation(t *testing.T) {
-	r := newRig(t)
-	t.Setenv("DOCKER_SANDBOXES_DOCKER_SIZE", "99g")
-	r.write("kits/agents/ada/storage.env", "DOCKER_SANDBOXES_ROOT_SIZE=20g\n")
-	kit, err := ReadKit(registry.Registry{Root: filepath.Join(r.dir, "kits")}, "ada")
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.opts.Kit = kit
-	if err := r.run(); err != nil {
-		t.Fatalf("%v\n%s", err, r.calls())
-	}
-	if !strings.Contains(r.calls(), "created with 20g docker=\n") {
-		t.Fatalf("calls:\n%s", r.calls())
+	r.order("systemctl enable hermes-vm@ada.service", "guest systemctl enable --now hermes-gateway.service", "job ready")
+	if strings.Contains(r.calls(), "msb remove") || strings.Contains(r.calls(), "msb create") || strings.Contains(r.calls(), "job fresh") {
+		t.Fatalf("the resumed activation built or checked the VM again:\n%s", r.calls())
 	}
 }
 
-// The collector pause shares the host's one record with the bash guards: an earlier pause's
-// state wins, and a phase record without a copy keeps the timer stopped (fail closed).
+// The collector pause shares the host's one record with the other lifecycle tools: an earlier
+// pause's state wins.
 func TestCollectorPauseSharesTheHostRecord(t *testing.T) {
 	r := newRig(t)
 	os.MkdirAll(r.agent.Paths.Pairs, 0o700)
 	record := filepath.Join(r.agent.Paths.Pairs, "collector.json")
 	os.WriteFile(record, []byte(`{"previous_state":"active"}`), 0o600)
-	r.write("timer", "inactive\n") // stopped by the earlier pause
+	r.write("unit-collector.timer", "inactive\n") // stopped by the earlier pause
 	if err := r.run(); err != nil {
 		t.Fatalf("%v\n%s", err, r.calls())
 	}
 	if _, err := os.Stat(record); err == nil || !strings.Contains(r.calls(), "systemctl start collector.timer") {
 		t.Fatalf("the earlier pause's active timer was not restored:\n%s", r.calls())
 	}
-
-	r2 := newRig(t)
-	os.MkdirAll(r2.agent.Paths.Pairs, 0o700)
-	os.WriteFile(filepath.Join(r2.agent.Paths.Pairs, "other.json"), []byte(`{"phase":"complete"}`), 0o600)
-	if err := r2.run(); err == nil || !strings.Contains(err.Error(), "collector_restore_failed") {
-		t.Fatalf("err %v", err)
-	}
-	if strings.Contains(r2.calls(), "systemctl start collector.timer") {
-		t.Fatal("restarted the collector beside a record naming no copy")
-	}
-	if _, err := os.Stat(filepath.Join(r2.agent.Paths.Pairs, "collector.json")); err != nil {
-		t.Fatal("the pause record was dropped")
+	// A timer that was stopped before the run stays stopped.
+	r = newRig(t)
+	r.write("unit-collector.timer", "inactive\n")
+	if err := r.run(); err != nil || strings.Contains(r.calls(), "systemctl start collector.timer") {
+		t.Fatalf("err %v\n%s", err, r.calls())
 	}
 }
 
@@ -633,11 +693,8 @@ func TestCheckChangesNothing(t *testing.T) {
 	if err := r.check(); err != nil {
 		t.Fatalf("%v\n%s", err, r.calls())
 	}
-	for _, forbidden := range []string{"sudo", "systemctl stop", "systemctl start", "systemctl enable", "systemctl disable",
-		"sbx stop", "sbx rm", "sbx env create", "sbx kit", "job"} {
-		if strings.Contains(r.calls(), forbidden) {
-			t.Fatalf("check ran %q:\n%s", forbidden, r.calls())
-		}
+	if r.calls() != "docker build cacheonly\n" {
+		t.Fatalf("check ran more than the build into the cache:\n%s", r.calls())
 	}
 	if _, err := os.Stat(filepath.Join(r.agent.State, "ada")); err == nil {
 		entries, _ := os.ReadDir(filepath.Join(r.agent.State, "ada"))
@@ -654,11 +711,12 @@ func TestCheckRefusesWhatPreflightWould(t *testing.T) {
 		name, want string
 		prepare    func(r *rig)
 	}{
-		{"kits sbx would refuse", "kit_invalid", func(r *rig) { r.write("fail-plan", "") }},
-		{"a kit that does not build", "kit_build_failed: ada", func(r *rig) { r.write("fail-build-ada", "") }},
+		{"an image that does not build", "vm_image_build_failed", func(r *rig) { r.write("fail-build", "") }},
 		{"no docker CLI", "docker_cli_missing", func(r *rig) { r.withoutDocker() }},
+		{"no VM", "vm_missing", func(r *rig) { r.vms() }},
+		{"a key that is missing", "secret_model_missing", func(r *rig) { os.Remove(r.opts.Secrets.File(r.opts.Secrets.Services[0])) }},
 		{"open run with changed seeds", "seeds_changed", func(r *rig) {
-			r.write("fail-rm", "")
+			r.write("fail-remove", "")
 			r.run()
 			r.opts.Kit.Manifest = append([]byte("changed "), r.opts.Kit.Manifest...)
 		}},
@@ -674,204 +732,159 @@ func TestCheckRefusesWhatPreflightWould(t *testing.T) {
 	}
 }
 
-// realHermes is the shape the real kits use: the version named once as a global ARG, then
-// brought into the build stage by a bare ARG (Dockerfile scoping).
-var realHermes = "ARG HERMES_VERSION=" + testHermes + "\nFROM debian\nARG HERMES_VERSION\n"
-
-// The Hermes version is read from the workload dockerfile's one ARG HERMES_VERSION line, and
-// recorded in the preflight receipt; anything else is refused before any change.
+// The Hermes version is the one troupe's record of the kit names, recorded in the preflight
+// receipt; a record without a version is refused before any change.
 func TestKitReadsTheHermesVersion(t *testing.T) {
 	r := newRig(t)
 	if r.opts.Kit.Hermes != testHermes {
 		t.Fatalf("hermes %q", r.opts.Kit.Hermes)
 	}
-	root := filepath.Join(r.dir, "kits")
-	for name, dockerfile := range map[string]string{
-		"missing":       "FROM debian\n",
-		"no value":      "FROM debian\nARG HERMES_VERSION\n",
-		"twice, scoped": "ARG HERMES_VERSION=" + testHermes + "\nFROM debian\nARG HERMES_VERSION=" + testHermes + "\n",
-		"short":         "ARG HERMES_VERSION=0.9\n",
-		"a tag":         "ARG HERMES_VERSION=v" + testHermes + "\n",
-		"trailing text": "ARG HERMES_VERSION=" + testHermes + "x\n",
-		"twice":         "ARG HERMES_VERSION=" + testHermes + "\nARG HERMES_VERSION=" + testHermes + "\n",
-		"a branch":      "ARG HERMES_VERSION=main\n",
-	} {
+	record := filepath.Join(registry.KitFolder(r.data, testRef), registry.PublishedFile)
+	text, _ := os.ReadFile(record)
+	for name, version := range map[string]string{"missing": "", "short": "0.9", "a tag": "v" + testHermes, "trailing text": testHermes + "x", "a branch": "main"} {
 		t.Run(name, func(t *testing.T) {
-			r.write("kits/kits/coder/coder.dockerfile", dockerfile)
-			if _, err := ReadKit(registry.Registry{Root: root}, "ada"); err == nil || !strings.Contains(err.Error(), "HERMES_VERSION") {
+			os.WriteFile(record, []byte(strings.Replace(string(text), `"hermes":"`+testHermes+`"`, `"hermes":"`+version+`"`, 1)), 0o644)
+			if _, err := ReadKit(r.reg, "ada"); err == nil || !strings.Contains(err.Error(), "no Hermes version") {
 				t.Fatalf("err %v", err)
 			}
 		})
-	}
-	r.write("kits/kits/coder/coder.dockerfile", realHermes)
-	if err := os.Remove(filepath.Join(r.dir, "kits/kits/coder/coder.dockerfile")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ReadKit(registry.Registry{Root: root}, "ada"); err == nil {
-		t.Fatal("a workload without its dockerfile was accepted")
 	}
 
 	r2 := newRig(t)
 	r2.write("fail-create", "")
 	r2.run()
 	var pre map[string]any
-	if !readReceipt(r2.current("preflight.json"), &pre) || pre["target_hermes"] != testHermes || pre["schema"] != "replacement-v3" {
+	if !readReceipt(r2.current("preflight.json"), &pre) || pre["target_hermes"] != testHermes || pre["old_id"] != "old" {
 		t.Fatalf("preflight receipt %v", pre)
 	}
-	for _, gone := range []string{"target_image", "image_id"} {
-		if _, ok := pre[gone]; ok {
-			t.Fatalf("the receipt still records %s: %v", gone, pre)
-		}
-	}
 }
 
-// The declarations hash covers every file sbx builds and creates the VM from.
-func TestDeclarationsCoverTheKitFiles(t *testing.T) {
+// The declarations hash covers the records the VM is created from: the agent's (its pinned kit
+// and its sizes) and troupe's record of that kit.
+func TestDeclarationsCoverTheAgentsAndTheKitsRecords(t *testing.T) {
 	r := newRig(t)
-	root := filepath.Join(r.dir, "kits")
 	before := r.opts.Kit.Declarations
-	for _, file := range []string{"kits/kits/coder/coder.dockerfile", "kits/kits/coder/coder.yaml", "kits/kits/coder/.dockerignore",
-		"kits/agents/ada/ada.yaml", "kits/agents/ada/ada.dockerfile", "kits/agents/ada/.dockerignore", "kits/agents/ada/sbxenv.yaml", "kits/agents/ada/storage.env"} {
-		t.Run(file, func(t *testing.T) {
-			path := filepath.Join(r.dir, file)
-			original, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer os.WriteFile(path, original, 0o644)
-			os.WriteFile(path, append(append([]byte(nil), original...), "# changed\n"...), 0o644)
-			kit, err := ReadKit(registry.Registry{Root: root}, "ada")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if kit.Declarations == before {
-				t.Fatalf("changing %s left the declarations unchanged", file)
-			}
-		})
+	rec, _ := r.reg.Record("ada")
+	changed := rec
+	changed.CPUs = 4
+	r.record(changed)
+	if r.readKit().Declarations == before {
+		t.Fatal("changing the agent's record left the declarations unchanged")
 	}
-	// The negative control: unchanged kits hash the same.
-	if kit, err := ReadKit(registry.Registry{Root: root}, "ada"); err != nil || kit.Declarations != before {
-		t.Fatalf("unchanged kits: %v", err)
+	r.record(rec)
+	// The negative control: unchanged records hash the same.
+	if r.readKit().Declarations != before {
+		t.Fatal("unchanged records hash differently")
+	}
+	record := filepath.Join(registry.KitFolder(r.data, testRef), registry.PublishedFile)
+	text, _ := os.ReadFile(record)
+	os.WriteFile(record, []byte(strings.Replace(string(text), `"version":"1.2.0"`, `"version":"1.2.1"`, 1)), 0o644)
+	if r.readKit().Declarations == before {
+		t.Fatal("changing the kit's record left the declarations unchanged")
 	}
 }
 
-// A resumed recreate refuses kits whose workload dockerfile changed since its preflight.
-func TestAChangedDockerfileIsRefusedOnResume(t *testing.T) {
+// A resumed recreate refuses an agent whose record changed since its preflight.
+func TestAChangedRecordIsRefusedOnResume(t *testing.T) {
 	r := newRig(t)
 	r.write("fail-create", "")
 	r.run()
-	os.Remove(filepath.Join(r.dir, "fail-create"))
-	r.write("kits/kits/coder/coder.dockerfile", "FROM debian:trixie\nARG HERMES_VERSION="+testHermes+"\n")
-	kit, err := ReadKit(registry.Registry{Root: filepath.Join(r.dir, "kits")}, "ada")
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.opts.Kit = kit
-	os.Remove(filepath.Join(r.dir, "calls"))
+	r.remove("fail-create")
+	rec, _ := r.reg.Record("ada")
+	rec.MemoryGiB = 8
+	r.record(rec)
+	r.opts.Kit = r.readKit()
+	r.remove("calls")
 	if err := r.run(); err == nil || !strings.Contains(err.Error(), "declarations_changed") {
 		t.Fatalf("err %v", err)
 	}
-	if strings.Contains(r.calls(), "sbx env create") {
-		t.Fatalf("created from changed kits:\n%s", r.calls())
+	if strings.Contains(r.calls(), "msb create") {
+		t.Fatalf("created from a changed record:\n%s", r.calls())
 	}
 }
 
-// Kits sbx env plan refuses stop the recreate before anything changes.
-func TestKitsSbxRefusesStopThePreflight(t *testing.T) {
-	r := newRig(t)
-	r.write("fail-plan", "")
-	if err := r.run(); err == nil || !strings.Contains(err.Error(), "kit_invalid") {
-		t.Fatalf("err %v", err)
+// The example kit in this repository, kept as troupe keeps a kit, reads as a complete kit.
+func TestTheExampleKitReads(t *testing.T) {
+	example, err := filepath.Abs("../../examples/kit")
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, step := range []string{"job", "systemctl stop hermes-gateway", "sbx stop", "sbx rm", "sbx env create"} {
+	const reference = "registry.example.com/kits/coder:1.2.0"
+	data := t.TempDir()
+	kit := registry.KitFolder(data, reference)
+	write := func(path, text string) {
+		os.MkdirAll(filepath.Dir(path), 0o755)
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err = filepath.Walk(example, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(example, path)
+		// troupe keeps the label's files and the templates at the folder's top.
+		rel = strings.TrimPrefix(strings.TrimPrefix(rel, "troupe/"), "templates/")
+		text, err := os.ReadFile(path)
+		if err == nil {
+			write(filepath.Join(kit, rel), string(text))
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(kit, registry.PublishedFile), `{"reference":"`+reference+`","type":"coder","version":"1.2.0","hermes":"0.22.2","format":2}`)
+	folder := filepath.Join(data, "agents", "ada")
+	write(filepath.Join(folder, "files/home/.hermes/.env"), "SLACK_MANAGER=U0EEEEEEEE\nSLACK_HOME_CHANNEL=U0EEEEEEEE\nSLACK_ALLOWED_USERS=U0EEEEEEEE\n")
+	write(filepath.Join(folder, "files/home/.hermes/SOUL.md"), "I am Ada.\n")
+	write(filepath.Join(folder, "slack.env"), "SLACK_WORKSPACE=\n")
+	if err := registry.WriteRecord(folder, registry.Record{Reference: reference, Type: "coder", Version: "1.2.0", CreatedAt: "2026-01-02T03:04:05Z",
+		DisplayName: "Ada", CPUs: 4, MemoryGiB: 6, RootGiB: 50, DockerGiB: 10, Services: []string{"model", "slack-bot", "slack-app"}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadKit(registry.Registry{Data: data}, "ada")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Hermes != "0.22.2" || got.Base != kit || got.Slack == nil || len(got.Slack.Scopes) == 0 || got.ConfigSHA == "" || got.DockerGiB != 10 {
+		t.Fatalf("kit %+v", got)
+	}
+}
+
+// An image that does not build stops the run before anything is stopped or removed, and a
+// resumed run that has not removed the old VM builds again first.
+func TestAFailingImageBuildStopsBeforeRemoval(t *testing.T) {
+	r := newRig(t)
+	r.write("fail-build", "")
+	if err := r.run(); failureClass(err) != "vm_image_build_failed" {
+		t.Fatalf("err %v\n%s", err, r.calls())
+	}
+	for _, step := range []string{"job drain", "systemctl stop hermes-vm@", "msb stop", "msb remove", "msb create"} {
 		if strings.Contains(r.calls(), step) {
-			t.Fatalf("%s ran:\n%s", step, r.calls())
+			t.Fatalf("%s ran after a failed build:\n%s", step, r.calls())
 		}
 	}
 	if _, err := os.Stat(r.current("preflight.json")); err == nil {
 		t.Fatal("a refused preflight left a receipt")
 	}
-}
-
-// An open transaction an older troupe recorded (replacement-v2, image based) is never resumed.
-func TestAnOlderReceiptSchemaIsRefused(t *testing.T) {
-	r := newRig(t)
-	r.write("fail-create", "")
+	// Interrupted before the removal, then the image stops building: the resumed run refuses.
+	r = newRig(t)
+	r.stuck()
 	r.run()
-	os.Remove(filepath.Join(r.dir, "fail-create"))
-	data, err := os.ReadFile(r.current("preflight.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(r.current("preflight.json"), bytes.Replace(data, []byte("replacement-v3"), []byte("replacement-v2"), 1), 0o600)
-	os.Remove(filepath.Join(r.dir, "calls"))
-	if err := r.check(); err == nil || !strings.Contains(err.Error(), "receipt_schema_outdated") {
-		t.Fatalf("check: %v", err)
-	}
-	if err := r.run(); err == nil || !strings.Contains(err.Error(), "receipt_schema_outdated") {
-		t.Fatalf("err %v", err)
-	}
-	if strings.Contains(r.calls(), "sbx env create") || strings.Contains(r.calls(), "job") {
-		t.Fatalf("resumed an older transaction:\n%s", r.calls())
-	}
-}
-
-// The example kit in this repository reads as a complete kit.
-func TestTheExampleKitReads(t *testing.T) {
-	root, err := filepath.Abs("../../examples/kit")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"ada", "grace"} {
-		kit, err := ReadKit(registry.Registry{Root: root}, name)
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		if !semver.MatchString(kit.Hermes) || kit.Base != filepath.Join(root, "kits", "coder") {
-			t.Fatalf("%s: hermes %q base %s", name, kit.Hermes, kit.Base)
-		}
-	}
-}
-
-// A kit that does not build stops the run before anything is stopped or removed, and a resumed
-// run that has not removed the old VM builds again first.
-func TestAFailingKitBuildStopsBeforeRemoval(t *testing.T) {
-	for _, kit := range []string{"coder", "ada"} {
-		t.Run(kit, func(t *testing.T) {
-			r := newRig(t)
-			r.write("fail-build-"+kit, "")
-			if err := r.run(); err == nil || !strings.Contains(err.Error(), "kit_build_failed: "+kit) {
-				t.Fatalf("err %v\n%s", err, r.calls())
-			}
-			for _, step := range []string{"job drain", "systemctl stop hermes-gateway", "sbx stop", "sbx rm", "sbx env create"} {
-				if strings.Contains(r.calls(), step) {
-					t.Fatalf("%s ran after a failed build:\n%s", step, r.calls())
-				}
-			}
-			if _, err := os.Stat(r.current("preflight.json")); err == nil {
-				t.Fatal("a refused preflight left a receipt")
-			}
-		})
-	}
-	// Interrupted before the removal, then the kit stops building: the resumed run refuses.
-	r := newRig(t)
-	r.agent.Timing.StopWait = time.Millisecond
-	r.write("fail-stop", "")
-	r.run()
-	os.Remove(filepath.Join(r.dir, "fail-stop"))
-	r.write("fail-build-coder", "")
-	os.Remove(filepath.Join(r.dir, "calls"))
-	if err := r.run(); err == nil || !strings.Contains(err.Error(), "kit_build_failed: coder") {
+	r.write("fail-build", "")
+	r.remove("calls")
+	if err := r.run(); failureClass(err) != "vm_image_build_failed" {
 		t.Fatalf("resume: %v\n%s", err, r.calls())
 	}
-	if strings.Contains(r.calls(), "sbx rm") || strings.Contains(r.calls(), "sbx env create") {
+	if strings.Contains(r.calls(), "msb remove") || strings.Contains(r.calls(), "msb create") {
 		t.Fatalf("removed or created after a failed build:\n%s", r.calls())
 	}
 }
 
 // withoutDocker removes the fake docker and every PATH folder holding a docker, keeping the rest.
 func (r *rig) withoutDocker() {
-	os.Remove(filepath.Join(r.dir, "bin", "docker"))
+	r.remove("bin/docker")
 	var kept []string
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
 		if _, err := os.Stat(filepath.Join(dir, "docker")); err != nil {
@@ -879,131 +892,6 @@ func (r *rig) withoutDocker() {
 		}
 	}
 	r.t.Setenv("PATH", strings.Join(kept, string(os.PathListSeparator)))
-}
-
-// publishedRef is the pinned kit a published ada is created from.
-const publishedRef = "ghcr.io/example/coder:1.2.0"
-
-// published turns the rig's ada into a published agent: troupe's data folder holds her
-// environment on a pinned, kept kit with no Slack and no tools, and docker also pulls.
-func (r *rig) published() string {
-	data := filepath.Join(r.dir, "data")
-	kit := registry.KitFolder(data, publishedRef)
-	rel := func(path string) string { p, _ := filepath.Rel(r.dir, path); return p }
-	r.write(rel(filepath.Join(kit, registry.PublishedFile)), `{"reference":"`+publishedRef+`","type":"coder","version":"1.2.0","hermes":"`+testHermes+`"}`)
-	r.write(rel(filepath.Join(kit, "services.json")), `{"services":[{"name":"venice","prompt":"Venice API key","required":true,"delivery":"native","domains":["api.venice.ai"]}]}`)
-	r.write(rel(filepath.Join(kit, "files/home/.hermes/config.yaml")), "model: x\n")
-	r.write("data/agents/ada/sbxenv.yaml", "schemaVersion: \"1\"\nname: ada\nagent: coder\n\nkits:\n  - \""+publishedRef+"\"\n  - \".\"\n\nsandboxOptions:\n  cpus: 2\n  memory: 4g\n")
-	r.write("data/agents/ada/ada.yaml", "# syntax=docker/sandbox-kit:3\nschemaVersion: \"3\"\nkind: mixin\nversion: \"1.0.0\"\nprovides: [\"ada@1.0.0\"]\nrequires: [\"coder\"]\n")
-	r.write("data/agents/ada/ada.dockerfile", "FROM scratch\n")
-	r.write("data/agents/ada/.dockerignore", "sbxenv.yaml\nstorage.env\nsource.json\n")
-	r.write("data/agents/ada/storage.env", "DOCKER_SANDBOXES_ROOT_SIZE=20g\n")
-	r.write("data/agents/ada/files/home/.hermes/.env", "# written by troupe\n")
-	r.write("data/agents/ada/files/home/.hermes/SOUL.md", "I am Ada.\n")
-	r.write("bin/docker", `#!/bin/sh
-d=$(dirname "$0")/..
-if [ "$1" = pull ]; then echo "docker pull $3" >> "$d/calls"; [ -f "$d/fail-pull" ] && exit 1; exit 0; fi
-echo "docker build $(basename "$3") $4 $(basename "$5") $6 $7" >> "$d/calls"
-exit 0
-`)
-	os.Chmod(filepath.Join(r.dir, "bin/docker"), 0o755)
-	return data
-}
-
-// Recreating a published agent (reset, resize) makes sbx accept its kit's registry before the old
-// VM is removed: sbx env create reads the kit after, and a fresh sbx accepts only docker.io/.
-// A setting troupe cannot read stops it while the old VM still runs.
-func TestRecreatingAPublishedAgentAllowsItsRegistryFirst(t *testing.T) {
-	setup := func(t *testing.T) *rig {
-		r := newRig(t)
-		data := r.published()
-		r.agent.Slack = false
-		kit, err := ReadKit(registry.Registry{Data: data}, "ada")
-		if err != nil {
-			t.Fatal(err)
-		}
-		services, err := secret.Services("ada", []string{"venice"}, kit.Base)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r.opts.Secrets.Services = services
-		r.opts.Kit = kit
-		return r
-	}
-	r := setup(t)
-	r.run()
-	prefix := path.Dir(publishedRef) + "/"
-	r.order(`sbx settings set ["docker.io/","`+prefix+`"]`, "sbx env plan", "docker pull "+publishedRef, "sbx rm")
-	if !strings.Contains(r.out.String(), "Allowed sbx to read kits from "+prefix) {
-		t.Fatalf("output:\n%s", r.out.String())
-	}
-
-	r = setup(t)
-	r.write("sources", "null\n")
-	if err := r.run(); failureClass(err) != "kit_source_not_allowed" || strings.Contains(r.calls(), "sbx rm") {
-		t.Fatalf("err %v\n%s", err, r.calls())
-	}
-}
-
-func TestCreateAPublishedAgent(t *testing.T) {
-	r := newRig(t)
-	data := r.published()
-	r.write("inventory.json", `[]`)
-	r.write("active", "inactive\n")
-	r.write("mainpid", "0\n")
-	r.agent.Slack = false
-	kit, err := ReadKit(registry.Registry{Data: data}, "ada")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if kit.Reference != publishedRef || kit.Hermes != testHermes || kit.Slack != nil || kit.Setup != nil {
-		t.Fatalf("kit %+v", kit)
-	}
-	services, err := secret.Services("ada", []string{"venice"}, kit.Base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.opts.Secrets.Services = services
-	r.opts.Kit, r.opts.Create = kit, true
-	if err := r.run(); err != nil {
-		t.Fatalf("%v\n%s", err, r.calls())
-	}
-	// A creation, resumed or not, has no plan: sbx accepts the registry before it reads the kit.
-	r.order(`sbx settings set ["docker.io/","`+path.Dir(publishedRef)+`/"]`, "sbx env create")
-	if !strings.Contains(r.out.String(), "Ada creation: Getting the published kit, adding Ada's settings and creating the new VM.") {
-		t.Fatalf("output:\n%s", r.out.String())
-	}
-	// A creation has no old VM to protect: no plan, pull or prebuild before sbx env create,
-	// which pulls and builds the kits itself (troupe create already pulled the kit to read it).
-	r.order("created with 20g", "job fresh", "systemctl start hermes-gateway@ada.service")
-	for _, early := range []string{"sbx env plan", "docker pull", "docker build"} {
-		if strings.Contains(r.calls(), early) {
-			t.Fatalf("a creation ran %s before sbx env create:\n%s", early, r.calls())
-		}
-	}
-}
-
-func TestAPublishedKitsRecordIsPartOfItsDeclarations(t *testing.T) {
-	r := newRig(t)
-	data := r.published()
-	first, err := ReadKit(registry.Registry{Data: data}, "ada")
-	if err != nil {
-		t.Fatal(err)
-	}
-	record := filepath.Join(registry.KitFolder(data, publishedRef), registry.PublishedFile)
-	text, _ := os.ReadFile(record)
-	os.WriteFile(record, []byte(strings.Replace(string(text), `"version":"1.2.0"`, `"version":"1.2.1"`, 1)), 0o644)
-	second, err := ReadKit(registry.Registry{Data: data}, "ada")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if first.Declarations == second.Declarations {
-		t.Fatal("the published kit's record is not declared")
-	}
-	os.WriteFile(record, []byte(strings.Replace(string(text), testHermes, "nope", 1)), 0o644)
-	if _, err := ReadKit(registry.Registry{Data: data}, "ada"); err == nil {
-		t.Fatal("read a published kit with no Hermes version")
-	}
 }
 
 func TestSelfTestShowsTheReplyEscaped(t *testing.T) {
@@ -1047,33 +935,24 @@ func TestSelfTestFailureNamesTheCause(t *testing.T) {
 	}
 }
 
-// deleteRig is a published ada with every record troupe keeps of an agent, beside grace.
+// deleteRig is ada with every record troupe keeps of an agent, beside grace's.
 func deleteRig(t *testing.T) (*rig, string, []string) {
 	r := newRig(t)
-	data := r.published()
-	r.write("image-ada", "sandbox-kit-assembled:aaa")
-	r.write("image-grace", "sandbox-kit-assembled:bbb")
-	home := filepath.Join(r.dir, "home")
+	home := r.path("home")
 	records := []string{
-		filepath.Join(home, ".local/state/credentials/ada/venice.cred"),
+		filepath.Join(home, ".local/state/credentials/ada/model.cred"),
 		filepath.Join(r.agent.State, "ada/reseed/completed/x/ready.json"),
-		filepath.Join(r.dir, "ada-updates/ada-state.zip"),
-		filepath.Join(r.dir, "live-apply/ada/plan.json"),
+		r.path("ada-updates/ada-state.zip"),
+		r.path("live-apply/ada/plan.json"),
 		filepath.Join(home, ".local/state/troupe/ada/create.log"),
-		filepath.Join(r.dir, "pairs/ada.json"),
 	}
 	for _, path := range records {
 		rel, _ := filepath.Rel(r.dir, path)
 		r.write(rel, "x")
 	}
-	r.write("pairs/ada.json", `{"phase":"complete"}`)
-	r.write("pairs/grace.json", "x")
 	r.write("live-apply/grace/plan.json", "x")
-	r.write("templates.json", `[{"repository":"docker.io/library/sbx-kit-src","tag":"ada-0123456789ab"},
- {"repository":"docker.io/library/sbx-kit-src","tag":"ada-2-0123456789ab"},
- {"repository":"docker.io/library/sbx-kit-src","tag":"grace-0123456789ab"},
- {"repository":"docker.io/library/other","tag":"ada-0123456789ab"}]`)
-	return r, filepath.Join(data, "agents/ada"), records
+	r.write("home/.local/state/credentials/grace/model.cred", "x")
+	return r, filepath.Join(r.data, "agents/ada"), records
 }
 
 func TestDeleteRemovesTheAgentAndEveryRecordOfIt(t *testing.T) {
@@ -1081,20 +960,19 @@ func TestDeleteRemovesTheAgentAndEveryRecordOfIt(t *testing.T) {
 	if err := r.agent.Delete(context.Background(), folder); err != nil {
 		t.Fatalf("%v\n%s", err, r.calls())
 	}
-	r.order("systemctl disable --now hermes-gateway@ada.service", "sbx stop", "sbx rm", "sbx template template rm --force sandbox-kit-assembled:aaa",
-		"sbx template template rm --force docker.io/library/sbx-kit-src:ada-0123456789ab")
-	// Only ada's own kit sources: not ada-2's, grace's, or another repository's.
-	if n := strings.Count(r.calls(), "template rm"); n != 2 {
-		t.Fatalf("%d template removals:\n%s", n, r.calls())
+	// No drain: the unit goes first, so systemd does not start the VM again while it is removed.
+	r.order("systemctl disable --now hermes-vm@ada.service", "msb remove --force ada", "msb image remove troupe.local/ada:vm")
+	if strings.Contains(r.calls(), "job") || strings.Contains(r.calls(), "grace") {
+		t.Fatalf("calls:\n%s", r.calls())
 	}
 	for _, path := range append(records, folder, filepath.Join(r.agent.State, "ada")) {
 		if _, err := os.Stat(path); err == nil {
 			t.Fatalf("%s remains", path)
 		}
 	}
-	// Other agents' records and the kept published kit stay.
-	for _, path := range []string{"pairs/grace.json", "live-apply/grace/plan.json", "data/kits"} {
-		if _, err := os.Stat(filepath.Join(r.dir, path)); err != nil {
+	// Another agent's records and the kept kit stay.
+	for _, path := range []string{"live-apply/grace/plan.json", "home/.local/state/credentials/grace/model.cred", "data/kits"} {
+		if _, err := os.Stat(r.path(path)); err != nil {
 			t.Fatalf("%s was removed", path)
 		}
 	}
@@ -1103,63 +981,34 @@ func TestDeleteRemovesTheAgentAndEveryRecordOfIt(t *testing.T) {
 	}
 }
 
-func TestDeleteRefusesWhileACopyIsInProgress(t *testing.T) {
-	r, folder, records := deleteRig(t)
-	r.write("pairs/ada.json", `{"phase":"copying"}`)
-	if err := r.agent.Delete(context.Background(), folder); err == nil || !strings.Contains(err.Error(), "a_copy_is_in_progress") {
-		t.Fatalf("err %v", err)
-	}
-	if strings.Contains(r.calls(), "sbx rm") {
-		t.Fatal("removed the VM")
-	}
-	for _, path := range append(records, folder) {
-		if _, err := os.Stat(path); err != nil {
-			t.Fatalf("%s removed", path)
-		}
-	}
-}
-
-func TestDeleteKeepsAnImageAnotherSandboxUses(t *testing.T) {
+// With no folder named, the agent's own folder stays.
+func TestDeleteWithoutAFolderKeepsIt(t *testing.T) {
 	r, folder, _ := deleteRig(t)
-	r.write("image-grace", "sandbox-kit-assembled:aaa")
-	if err := r.agent.Delete(context.Background(), folder); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(r.calls(), "sandbox-kit-assembled") {
-		t.Fatalf("removed a shared image:\n%s", r.calls())
-	}
-}
-
-func TestDeleteKeepsALocalAgentsFolderAndTheBaseImage(t *testing.T) {
-	r, _, _ := deleteRig(t)
-	r.write("image-ada", "ghcr.io/example/coder@sha256:"+strings.Repeat("a", 64))
 	if err := r.agent.Delete(context.Background(), ""); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(r.calls(), "rm --force ghcr.io") {
-		t.Fatalf("removed an image that is not the VM's own:\n%s", r.calls())
-	}
-	if _, err := os.Stat(filepath.Join(r.dir, "kits/agents/ada/sbxenv.yaml")); err != nil {
-		t.Fatal("removed the local agent's kit folder")
+	if _, err := os.Stat(filepath.Join(folder, registry.AgentFile)); err != nil {
+		t.Fatal("removed the agent's folder")
 	}
 }
 
 func TestAnInterruptedDeleteFinishesWhenRunAgain(t *testing.T) {
 	r, folder, records := deleteRig(t)
-	r.write("fail-rm", "")
-	if err := r.agent.Delete(context.Background(), folder); err == nil || !strings.Contains(err.Error(), "sandbox_remove_failed") {
+	r.write("fail-remove", "")
+	if err := r.agent.Delete(context.Background(), folder); err == nil || !strings.Contains(err.Error(), "vm_remove_failed") {
 		t.Fatalf("err %v", err)
 	}
 	if _, err := os.Stat(records[0]); err != nil {
 		t.Fatal("keys removed before the VM")
 	}
-	os.Remove(filepath.Join(r.dir, "fail-rm"))
+	r.remove("fail-remove")
 	if err := r.agent.Delete(context.Background(), folder); err != nil {
 		t.Fatal(err)
 	}
-	// With no sandbox left, a further run only clears what remains.
-	if err := r.agent.Delete(context.Background(), folder); err != nil {
-		t.Fatal(err)
+	// With no VM left, a further run only clears what remains.
+	r.remove("calls")
+	if err := r.agent.Delete(context.Background(), folder); err != nil || strings.Contains(r.calls(), "msb remove") {
+		t.Fatalf("err %v\n%s", err, r.calls())
 	}
 }
 
@@ -1168,16 +1017,16 @@ func TestChatAttachesHermesToTheTerminalOfARunningAgent(t *testing.T) {
 	if err := r.agent.Chat(context.Background(), os.Stdin, os.Stdout, os.Stderr); err != nil {
 		t.Fatalf("%v\n%s", err, r.calls())
 	}
-	if !strings.Contains(r.calls(), "sbx exec -it -w /home/agent/workspace ada /home/agent/.local/bin/hermes --tui") {
+	if !r.has("msb exec --workdir /home/agent/workspace --tty ada -- /home/agent/.local/bin/hermes --tui") {
 		t.Fatalf("calls:\n%s", r.calls())
 	}
 }
 
 func TestChatRefusesAStoppedAgent(t *testing.T) {
 	for name, prepare := range map[string]func(r *rig){
-		"vm stopped":      func(r *rig) { r.write("inventory.json", `[{"name":"ada","id":"old","status":"stopped"}]`) },
-		"gateway stopped": func(r *rig) { r.write("active", "inactive\n") },
-		"no vm":           func(r *rig) { r.write("inventory.json", `[]`) },
+		"vm stopped":   func(r *rig) { r.vms("ada old Stopped") },
+		"unit stopped": func(r *rig) { r.write("unit-hermes-vm@ada.service", "inactive\n") },
+		"no vm":        func(r *rig) { r.vms() },
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t)
@@ -1186,185 +1035,73 @@ func TestChatRefusesAStoppedAgent(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "start it first: troupe start ada") {
 				t.Fatalf("err %v", err)
 			}
-			if strings.Contains(r.calls(), "exec -it") {
+			if strings.Contains(r.calls(), "exec") {
 				t.Fatal("opened a chat that would boot the VM behind troupe")
 			}
 		})
 	}
 }
 
-// slackPublished gives the rig's published ada Slack: its kit's manifest and Slack services, its
-// .env home and allowlist, and its own slack.env with no workspace yet and no boundary channels.
-func (r *rig) slackPublished() string {
-	data := r.published()
-	kit := registry.KitFolder(data, publishedRef)
-	rel := func(path string) string { p, _ := filepath.Rel(r.dir, path); return p }
-	r.write(rel(filepath.Join(kit, "slack-app-manifest.json")), `{"display_information":{"name":"AGENT"},"features":{"bot_user":{"display_name":"AGENT"}},"oauth_config":{"scopes":{"bot":["chat:write","im:history"]}}}`)
-	r.write(rel(filepath.Join(kit, "services.json")), `{"services":[
- {"name":"venice","prompt":"Venice API key","required":true,"delivery":"native","domains":["api.venice.ai"]},
- {"name":"slack-bot","prompt":"Slack bot token","required":true,"slack":true,"delivery":"placeholder","env":"SLACK_BOT_TOKEN","hosts":["slack.com"],"placeholder":"sbx-cs-{agent}-slack-bot"},
- {"name":"slack-app","prompt":"Slack app token","required":true,"slack":true,"delivery":"placeholder","env":"SLACK_APP_TOKEN","hosts":["slack.com"],"placeholder":"sbx-cs-{agent}-slack-app"}]}`)
-	r.write("data/agents/ada/files/home/.hermes/.env", "SLACK_MANAGER=U0EEEEEEEE\nSLACK_HOME_CHANNEL=U0EEEEEEEE\nSLACK_ALLOWED_USERS=U0EEEEEEEE\n")
-	r.write("data/agents/ada/slack.env", "SLACK_WORKSPACE=\nSLACK_BOUNDARY_PUBLIC=\nSLACK_BOUNDARY_PRIVATE=\n")
-	return data
-}
-
-func TestAPublishedAgentsFirstSlackSetupPinsItsWorkspace(t *testing.T) {
+func TestAnAgentsFirstSlackSetupPinsItsWorkspace(t *testing.T) {
 	r := newRig(t)
-	data := r.slackPublished()
-	r.write("inventory.json", `[]`)
-	r.write("active", "inactive\n")
-	r.write("mainpid", "0\n")
+	r.write("data/agents/ada/slack.env", "SLACK_WORKSPACE=\n")
+	r.write("data/agents/ada/files/home/.hermes/.env", "SLACK_MANAGER=U0EEEEEEEE\nSLACK_HOME_CHANNEL=U0EEEEEEEE\nSLACK_ALLOWED_USERS=U0EEEEEEEE\n")
+	r.vms()
+	r.write("unit-hermes-vm@ada.service", "inactive\n")
 	r.write("answer-slack-setup", `{"status": "passed", "team": "T0LEARNED"}`)
-	kit, err := ReadKit(registry.Registry{Data: data}, "ada")
+	// No boundary channel is set on this machine, so none is sent: an empty one would pass vacuously.
+	unbounded := registry.Registry{Data: r.data}
+	kit, err := ReadKit(unbounded, "ada")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if kit.Slack == nil || kit.Slack.Team != "" || kit.Slack.File != filepath.Join(data, "agents/ada/slack.env") {
+	if kit.Slack == nil || kit.Slack.Team != "" || kit.Slack.File != filepath.Join(r.data, "agents/ada/slack.env") {
 		t.Fatalf("slack %+v", kit.Slack)
 	}
-	// No boundary channel is set, so none is sent: an empty one would pass vacuously.
 	var request struct {
 		Home     map[string]string `json:"home"`
 		Boundary map[string]string `json:"boundary"`
+		Tokens   any               `json:"tokens"`
 	}
-	json.Unmarshal(kit.slackRequest(map[string]string{}), &request)
-	if len(request.Boundary) != 0 || request.Home["scope_id"] != "" {
+	json.Unmarshal(kit.slackRequest(), &request)
+	if len(request.Boundary) != 0 || request.Home["scope_id"] != "" || request.Tokens != nil {
 		t.Fatalf("request %+v", request)
 	}
-	services, err := secret.Services("ada", []string{"venice"}, kit.Base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.opts.Secrets.Services = services
-	r.ciphertexts(r.opts.Secrets)
 	r.opts.Kit, r.opts.Create = kit, true
 	if err := r.run(); err != nil {
 		t.Fatalf("%v\n%s", err, r.calls())
 	}
-	if got, _ := os.ReadFile(filepath.Join(data, "agents/ada/slack.env")); !strings.Contains(string(got), "SLACK_WORKSPACE=T0LEARNED\n") {
+	if got, _ := os.ReadFile(filepath.Join(r.data, "agents/ada/slack.env")); !strings.Contains(string(got), "SLACK_WORKSPACE=T0LEARNED\n") {
 		t.Fatalf("slack.env %q", got)
 	}
 	if !strings.Contains(r.out.String(), "Pinned to the Slack workspace T0LEARNED") {
 		t.Fatalf("output %s", r.out.String())
 	}
+	// What the VM says is bounded before it becomes part of the record.
+	if err := kit.recordWorkspace("T" + strings.Repeat("A", 32)); err == nil {
+		t.Fatal("recorded a workspace ID of any length")
+	}
 	// The machine's boundary settings apply as they are when the kit is read, even ones set after
 	// the agent was created.
-	bounded, err := ReadKit(registry.Registry{Data: data, Boundary: [2]string{"C0PUBLIC1", ""}}, "ada")
+	bounded, err := ReadKit(registry.Registry{Data: r.data, Boundary: [2]string{"C0PUBLIC1", ""}}, "ada")
 	if err != nil {
 		t.Fatal(err)
 	}
-	json.Unmarshal(bounded.slackRequest(map[string]string{}), &request)
+	request.Boundary = nil
+	json.Unmarshal(bounded.slackRequest(), &request)
 	if len(request.Boundary) != 1 || request.Boundary["public"] != "C0PUBLIC1" {
 		t.Fatalf("boundary %+v", request.Boundary)
 	}
 	// Read again, the agent is now held to that workspace.
-	again, err := ReadKit(registry.Registry{Data: data}, "ada")
+	again, err := ReadKit(unbounded, "ada")
 	if err != nil || again.Slack.Team != "T0LEARNED" {
 		t.Fatalf("again %+v %v", again.Slack, err)
 	}
-}
-
-func TestAPublishedAgentsSlackSettingsAreFormatChecked(t *testing.T) {
-	for name, text := range map[string]string{
-		"a malformed workspace": "SLACK_WORKSPACE=nope\n",
-	} {
-		t.Run(name, func(t *testing.T) {
-			r := newRig(t)
-			data := r.slackPublished()
-			r.write("data/agents/ada/slack.env", text)
-			if _, err := ReadKit(registry.Registry{Data: data}, "ada"); err == nil {
-				t.Fatal("read")
-			}
-		})
+	// A setup that names no workspace leaves the agent unpinned and stops.
+	r = newRig(t)
+	r.write("data/agents/ada/slack.env", "SLACK_WORKSPACE=\n")
+	r.opts.Kit = r.readKit()
+	if err := r.run(); failureClass(err) != "slack_workspace_not_recorded" {
+		t.Fatalf("err %v", err)
 	}
-	// A local agent's base kit must still name its workspace and both boundaries.
-	r := newRig(t)
-	r.write("kits/kits/coder/slack.env", "SLACK_WORKSPACE=\nSLACK_BOUNDARY_PUBLIC=C0BBBBBBBB\nSLACK_BOUNDARY_PRIVATE=C0CCCCCCCC\n")
-	if _, err := ReadKit(registry.Registry{Root: filepath.Join(r.dir, "kits")}, "ada"); err == nil {
-		t.Fatal("a local kit without its workspace was read")
-	}
-}
-
-// imageRig is ada on sandbox-kit-assembled:old beside grace on her own image; the reset's new
-// VM runs sandbox-kit-assembled:new (the fake sbx env create).
-func imageRig(t *testing.T) *rig {
-	r := newRig(t)
-	r.write("image-ada", "sandbox-kit-assembled:old")
-	r.write("image-grace", "sandbox-kit-assembled:grace")
-	return r
-}
-
-// A reset removes the replaced VM's image once the new VM is ready, never before.
-func TestAResetRemovesTheReplacedVMsImage(t *testing.T) {
-	r := imageRig(t)
-	if err := r.run(); err != nil {
-		t.Fatalf("%v\n%s", err, r.calls())
-	}
-	r.order("sbx rm", "created with 20g", "job ready --platform slack", "sbx template template rm --force sandbox-kit-assembled:old")
-	if !strings.Contains(r.out.String(), "Ada reset: Removed the replaced VM's image sandbox-kit-assembled:old.") {
-		t.Fatalf("output:\n%s", r.out.String())
-	}
-}
-
-// The image stays when the new VM runs it too, when another sandbox runs it, and when sbx
-// refuses; none of these fails the reset.
-func TestAResetKeepsAnImageStillInUse(t *testing.T) {
-	for name, set := range map[string]func(*rig){
-		"the new VM runs it":        func(r *rig) { r.write("image-ada", "sandbox-kit-assembled:new") },
-		"another sandbox runs it":   func(r *rig) { r.write("image-grace", "sandbox-kit-assembled:old") },
-		"another sandbox's unknown": func(r *rig) { os.Remove(filepath.Join(r.dir, "image-grace")) },
-		"another sandbox runs it, named in full": func(r *rig) {
-			r.write("image-grace", "docker.io/library/sandbox-kit-assembled:old")
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			r := imageRig(t)
-			set(r)
-			if err := r.run(); err != nil {
-				t.Fatalf("%v\n%s", err, r.calls())
-			}
-			if strings.Contains(r.calls(), "template rm") {
-				t.Fatalf("removed an image in use:\n%s", r.calls())
-			}
-		})
-	}
-	r := imageRig(t)
-	r.write("fail-template-rm", "")
-	if err := r.run(); err != nil || !strings.Contains(r.out.String(), "The VM's image sandbox-kit-assembled:old stays") {
-		t.Fatalf("%v\n%s", err, r.out.String())
-	}
-}
-
-// A reset resumed after the old VM is gone still removes its image: the removal recorded it.
-func TestAResumedResetRemovesTheImageItRecorded(t *testing.T) {
-	r := imageRig(t)
-	r.write("fail-create", "")
-	if err := r.run(); err == nil {
-		t.Fatal("the planted create failure passed")
-	}
-	if strings.Contains(r.calls(), "template rm") {
-		t.Fatalf("removed the image before a new VM ran:\n%s", r.calls())
-	}
-	os.Remove(filepath.Join(r.dir, "fail-create"))
-	if err := r.run(); err != nil {
-		t.Fatalf("%v\n%s", err, r.calls())
-	}
-	if !strings.Contains(r.calls(), "sbx template template rm --force sandbox-kit-assembled:old") {
-		t.Fatalf("calls:\n%s", r.calls())
-	}
-}
-
-// A run that stopped after its last receipt, before it could remove the replaced image, has it
-// removed when the agent's next reset files that run away.
-func TestTheNextRunRemovesAnImageAnEarlierRunLeft(t *testing.T) {
-	r := imageRig(t)
-	r.write("image-ada", "sandbox-kit-assembled:mid")
-	rel := func(path string) string { p, _ := filepath.Rel(r.dir, path); return p }
-	r.write(rel(r.current("removal-authorized.json")), `{"mode":"recreate","old_id":"older","old_image":"sandbox-kit-assembled:old"}`)
-	r.write(rel(r.current("finalized.json")), `{"mode":"recreate","new_id":"old","finalized_at":"2026-01-01T00:00:00Z"}`)
-	if err := r.run(); err != nil {
-		t.Fatalf("%v\n%s", err, r.calls())
-	}
-	r.order("sbx template template rm --force sandbox-kit-assembled:old", "sbx rm", "sbx template template rm --force sandbox-kit-assembled:mid")
 }

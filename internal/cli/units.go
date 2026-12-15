@@ -21,7 +21,7 @@ func unitsHelp(names []string) string {
 		Args:     []help.Arg{{Name: "UNIT", Desc: "The unit: " + strings.Join(names, " or ") + "."}},
 		Notes: []string{
 			"Run it as the user who owns the agents, never as root, and install the result yourself:",
-			"troupe units render sbx-daemon.service | sudo tee /etc/systemd/system/sbx-daemon.service",
+			"troupe units render hermes-vm@.service | sudo tee /etc/systemd/system/hermes-vm@.service",
 		},
 	})
 }

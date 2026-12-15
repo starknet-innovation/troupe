@@ -11,6 +11,7 @@ import (
 
 	"github.com/starknet-innovation/troupe/internal/doctor"
 	"github.com/starknet-innovation/troupe/internal/published"
+	"github.com/starknet-innovation/troupe/internal/registry"
 	"github.com/starknet-innovation/troupe/internal/secret"
 )
 
@@ -28,7 +29,6 @@ func TestCreateArguments(t *testing.T) {
 		"a name too long":      {[]string{"create", "hermes", "--name", strings.Repeat("a", 36)}, "longer than 35 characters"},
 		"a malformed type":     {[]string{"create", "../hermes", "--name", "jane"}, "TYPE is a kit's name in the registry"},
 		"a type with capitals": {[]string{"create", "Hermes", "--name", "jane"}, "TYPE is a kit's name in the registry"},
-		"a type YAML rereads":  {[]string{"create", "true", "--name", "jane"}, "TYPE is a kit's name in the registry"},
 		"a type ending badly":  {[]string{"create", "hermes-", "--name", "jane"}, "TYPE is a kit's name in the registry"},
 		"a negative size":      {[]string{"create", "hermes", "--name", "jane", "--memory", "-1"}, "a whole number or max"},
 		"a size not a number":  {[]string{"create", "hermes", "--name", "jane", "--docker", "lots"}, "a whole number or max"},
@@ -43,7 +43,11 @@ func TestCreateArguments(t *testing.T) {
 	}
 }
 
-// home isolates every folder create reads and gives it a docker that records its calls and fails.
+// home isolates every folder a command reads and puts fakes first on PATH: a docker that
+// records its calls and fails, a sudo that records and passes, a systemctl that says every unit
+// is inactive, and an msb that records its calls and answers ls from ls.json (no VM without
+// it) and inspect NAME from inspect-NAME.json (failing without it); a file fail-COMMAND makes
+// that msb command fail.
 func home(t *testing.T) (string, string) {
 	t.Helper()
 	home := t.TempDir()
@@ -51,11 +55,17 @@ func home(t *testing.T) (string, string) {
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local/share"))
 	t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".local/state"))
-	t.Setenv("TROUPE_KITS", "")
+	// msb's home is then HOME/.troupe/msb: never the machine's, and never a scratch one.
+	t.Setenv("TROUPE_MSB_HOME", "")
 	t.Chdir(home)
 	bin := t.TempDir()
 	os.WriteFile(filepath.Join(bin, "docker"), []byte("#!/bin/sh\necho \"docker $*\" >> \""+bin+"/calls\"\nexit 1\n"), 0o755)
 	os.WriteFile(filepath.Join(bin, "sudo"), []byte("#!/bin/sh\necho \"sudo $*\" >> \""+bin+"/sudo-calls\"\nexit 0\n"), 0o755)
+	os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\necho inactive\nexit 3\n"), 0o755)
+	os.WriteFile(filepath.Join(bin, "msb"), []byte("#!/bin/sh\nd=\""+bin+"\"\necho \"msb $*\" >> \"$d/msb-calls\"\n"+
+		"[ -e \"$d/fail-$1\" ] && exit 1\n"+
+		"case \"$1\" in\n  ls) cat \"$d/ls.json\" 2>/dev/null || echo '[]' ;;\n"+
+		"  inspect) cat \"$d/inspect-$2.json\" 2>/dev/null || exit 1 ;;\nesac\n"), 0o755)
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	// The machine is ready, unless a test says otherwise.
 	saved := machineCheck
@@ -66,6 +76,12 @@ func home(t *testing.T) (string, string) {
 	keyTier = func() secret.Tier { return secret.TPM }
 	t.Cleanup(func() { keyTier = savedTier })
 	return home, bin
+}
+
+// msbCalls is what the fake msb was asked.
+func msbCalls(bin string) string {
+	data, _ := os.ReadFile(filepath.Join(bin, "msb-calls"))
+	return string(data)
 }
 
 // Every cli test reads an empty data folder, never the machine's published agents.
@@ -97,7 +113,10 @@ func TestAResumedCreateKeepsItsSizes(t *testing.T) {
 	h, bin := home(t)
 	folder := filepath.Join(h, ".local/share/troupe/agents/jane")
 	os.MkdirAll(folder, 0o700)
-	os.WriteFile(filepath.Join(folder, "source.json"), []byte(`{"reference":"ghcr.io/example/hermes:1.2.0","type":"hermes","version":"1.2.0"}`), 0o600)
+	if err := registry.WriteRecord(folder, registry.Record{Reference: "registry.example/kits/hermes:1.2.0", Type: "hermes", Version: "1.2.0",
+		DisplayName: "jane", CPUs: 4, MemoryGiB: 6, RootGiB: 50}); err != nil {
+		t.Fatal(err)
+	}
 	code, _, errs := run("create", "hermes", "--name", "jane", "--memory", "12")
 	if code != 1 || !strings.Contains(errs, "keeps the sizes, SOUL and picture it began with") {
 		t.Fatalf("exit %d: %s", code, errs)
@@ -110,12 +129,54 @@ func TestAResumedCreateKeepsItsSizes(t *testing.T) {
 	}
 }
 
+// An agent's unit starts its VM from troupe's own microsandbox home: with a scratch one set,
+// every command that acts on an agent is refused before it asks or changes anything. A delete
+// would otherwise find no VM and report the agent gone while it runs.
+func TestAScratchMicrosandboxHomeIsRefusedByEveryCommandOnAnAgent(t *testing.T) {
+	h, bin := home(t)
+	folder := publishedAgent(t, h)
+	t.Setenv("TROUPE_MSB_HOME", t.TempDir())
+	for _, args := range [][]string{{"create", "hermes", "--name", "joan"}, {"start", "jane"}, {"stop", "jane"}, {"restart", "jane"}, {"drain", "jane"},
+		{"reset", "jane", "--yes"}, {"resize", "jane", "--cpu", "2"}, {"secret", "set", "jane", "model"}, {"upgrade", "jane"},
+		{"rebuild", "jane"}, {"delete", "jane"}, {"chat", "jane"}} {
+		if code, _, errs := run(args...); code != 2 || !strings.Contains(errs, "unset TROUPE_MSB_HOME") {
+			t.Fatalf("%v: exit %d: %s", args, code, errs)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(bin, "sudo-calls")); err == nil || msbCalls(bin) != "" || !exists(folder) {
+		t.Fatal("a refused command asked for sudo or acted")
+	}
+	// Help still answers, and the unit's own command (which the live test runs) is not refused.
+	if code, _, _ := run("start", "--help"); code != 0 {
+		t.Fatal("help was refused")
+	}
+	if _, _, errs := run("vm", "stop", "jane"); strings.Contains(errs, "unset TROUPE_MSB_HOME") {
+		t.Fatal("the unit's stop was refused")
+	}
+}
+
+// A VM of the new agent's name, whoever made it, stops the creation before any kit is read.
+func TestCreateRefusesANameAVMHas(t *testing.T) {
+	h, bin := home(t)
+	os.WriteFile(filepath.Join(bin, "ls.json"), []byte(`[{"name":"jane","created_at":"2026-01-02T03:04:05Z","status":"Stopped"}]`), 0o644)
+	code, out, errs := run("create", "hermes", "--name", "jane")
+	if code != 1 || !strings.Contains(out+errs, "a VM named jane already exists") {
+		t.Fatalf("exit %d: %s%s", code, out, errs)
+	}
+	if _, err := os.Stat(filepath.Join(bin, "calls")); err == nil {
+		t.Fatal("docker ran")
+	}
+	if _, err := os.Stat(filepath.Join(h, ".local/state/credentials/jane")); err == nil {
+		t.Fatal("the refused name was claimed")
+	}
+}
+
 // A name any agent has, had, or holds keys for on this machine is refused before anything is
 // pulled or asked.
 func TestCreateRefusesANameInUse(t *testing.T) {
 	for name, plant := range map[string]string{
 		"receipts remain": ".local/state/sandbox-replacements/jane/reseed/completed/x",
-		"keys remain":     ".local/state/credentials/jane/venice.cred",
+		"keys remain":     ".local/state/credentials/jane/model.cred",
 	} {
 		t.Run(name, func(t *testing.T) {
 			home, bin := home(t)
@@ -162,18 +223,20 @@ func TestDeleteRefusesWhatTroupeDoesNotOwn(t *testing.T) {
 	}
 }
 
-// The confirmation is the name people read, quoted: a published agent's as created, else the
-// ID capitalized. Only that exact name goes on to the deletion.
+// The confirmation is the name people read, quoted, as the agent was created. Only that exact
+// name goes on to the deletion.
 func TestDeleteAsksForTheNameAsShown(t *testing.T) {
 	h, bin := home(t)
-	// The accepted name goes on to the deletion, which must reach only fakes here: sbx and
-	// systemctl record their call and fail, so nothing on this machine is touched.
-	for _, tool := range []string{"sbx", "systemctl"} {
-		os.WriteFile(filepath.Join(bin, tool), []byte("#!/bin/sh\necho \""+tool+" $*\" >> \""+bin+"/calls\"\nexit 1\n"), 0o755)
-	}
+	// The accepted name goes on to the deletion, which reaches only the fakes: msb lists the
+	// agent's VM and refuses to remove it.
+	os.WriteFile(filepath.Join(bin, "ls.json"), []byte(`[{"name":"mr-doyle","created_at":"2026-01-02T03:04:05Z","status":"Stopped"}]`), 0o644)
+	os.WriteFile(filepath.Join(bin, "fail-remove"), nil, 0o644)
 	folder := filepath.Join(h, ".local/share/troupe/agents/mr-doyle")
 	os.MkdirAll(folder, 0o700)
-	os.WriteFile(filepath.Join(folder, "source.json"), []byte(`{"reference":"ghcr.io/x/coder:2.0.1","type":"coder","display_name":"Mr. Doyle"}`), 0o600)
+	if err := registry.WriteRecord(folder, registry.Record{Reference: "registry.example/kits/coder:2.0.1", Type: "coder", Version: "2.0.1",
+		DisplayName: "Mr. Doyle", CPUs: 4, MemoryGiB: 6, RootGiB: 50}); err != nil {
+		t.Fatal(err)
+	}
 	defer func(saved func(context.Context, string) (string, error)) { readLine = saved }(readLine)
 	for _, c := range []struct{ typed, refused string }{{"mr-doyle", "troupe: Mr. Doyle was not deleted"}, {"Mr. Doyle", ""}} {
 		var asked string
@@ -182,13 +245,17 @@ func TestDeleteAsksForTheNameAsShown(t *testing.T) {
 		if want := `Deleting Mr. Doyle removes its VM, memory, keys and records for good. Type "Mr. Doyle" to delete it: `; asked != want {
 			t.Fatalf("asked %q", asked)
 		}
-		if c.refused != "" && !strings.Contains(errs, c.refused) {
-			t.Fatalf("typed %q: %s", c.typed, errs)
+		if c.refused != "" && (!strings.Contains(errs, c.refused) || msbCalls(bin) != "") {
+			t.Fatalf("typed %q: %s\n%s", c.typed, errs, msbCalls(bin))
 		}
-		// The accepted name reached the deletion, which stopped at the faked machine's checks.
-		if c.refused == "" && (strings.Contains(errs, "was not deleted") || !strings.Contains(errs+out, "sandboxd_unhealthy")) {
-			t.Fatalf("the name as shown did not start the deletion: %s%s", out, errs)
+		// The accepted name reached the deletion, which stopped where the fake msb refused.
+		if c.refused == "" && (strings.Contains(errs, "was not deleted") || !strings.Contains(msbCalls(bin), "msb remove --force mr-doyle") ||
+			!strings.Contains(out+errs, "vm_remove_failed")) {
+			t.Fatalf("the name as shown did not start the deletion: %s%s\n%s", out, errs, msbCalls(bin))
 		}
+	}
+	if _, err := os.Stat(folder); err != nil {
+		t.Fatal("a deletion that failed removed the agent's folder")
 	}
 }
 
@@ -201,37 +268,81 @@ func TestResetAndChatNeedAKnownAgent(t *testing.T) {
 	}
 }
 
-// publishedAgent writes troupe's data folder for a published agent jane (hermes, 4 CPUs, 6 GiB,
-// 50 GiB root) on a kept kit.
+const janeKit = "registry.example/kits/hermes:1.2.0"
+
+// publishedAgent writes troupe's data folder for the agent jane (hermes 1.2.0, 4 CPUs, 6 GiB,
+// a 50 GiB root disk and a 10 GiB Docker disk) on a kept kit that declares three services, of
+// which jane has keys for model and slack-bot.
 func publishedAgent(t *testing.T, h string) string {
 	t.Helper()
-	ref := "ghcr.io/example/hermes:1.2.0"
 	data := filepath.Join(h, ".local/share/troupe")
 	kit := filepath.Join(data, "kits", "hermes-1.2.0")
 	folder := filepath.Join(data, "agents/jane")
 	for name, text := range map[string]string{
-		filepath.Join(kit, "kit.json"):                       `{"reference":"` + ref + `","type":"hermes","version":"1.2.0","hermes":"0.22.2"}`,
+		filepath.Join(kit, "kit.json"):                       `{"reference":"` + janeKit + `","type":"hermes","version":"1.2.0","hermes":"0.22.2","format":2}`,
 		filepath.Join(kit, "files/home/.hermes/config.yaml"): "x\n",
-		filepath.Join(folder, "sbxenv.yaml"):                 "schemaVersion: \"1\"\nname: jane\nagent: hermes\n\nkits:\n  - \"" + ref + "\"\n  - \".\"\n\nsandboxOptions:\n  skills: \"off\"\n  cpus: 4\n  memory: 6g\n",
-		filepath.Join(folder, "jane.yaml"):                   "kind: mixin\n",
-		filepath.Join(folder, "jane.dockerfile"):             "FROM scratch\n",
-		filepath.Join(folder, ".dockerignore"):               "sbxenv.yaml\n",
-		filepath.Join(folder, "storage.env"):                 "DOCKER_SANDBOXES_ROOT_SIZE=50g\nDOCKER_SANDBOXES_DOCKER_SIZE=10g\n",
-		filepath.Join(folder, "files/home/.hermes/.env"):     "# x\n",
+		filepath.Join(kit, "services.json"): `{"services":[
+ {"name":"model","prompt":"Model key","required":true,"env":"MODEL_API_KEY","hosts":["api.example.com"]},
+ {"name":"slack-bot","prompt":"Bot token","required":true,"slack":true,"env":"SLACK_BOT_TOKEN","hosts":["slack.com","files.slack.com"]},
+ {"name":"search","prompt":"Search key","env":"SEARCH_API_KEY","hosts":["search.example.com"]}]}`,
+		filepath.Join(folder, "files/home/.hermes/.env"): "# x\n",
 	} {
 		os.MkdirAll(filepath.Dir(name), 0o700)
 		os.WriteFile(name, []byte(text), 0o600)
+	}
+	if err := registry.WriteRecord(folder, registry.Record{Reference: janeKit, Type: "hermes", Version: "1.2.0", CreatedAt: "2026-01-02T03:04:05Z",
+		DisplayName: "Jane", CPUs: 4, MemoryGiB: 6, RootGiB: 50, DockerGiB: 10, Services: []string{"model", "slack-bot"}}); err != nil {
+		t.Fatal(err)
 	}
 	t.Setenv("XDG_DATA_HOME", filepath.Join(h, ".local/share"))
 	return folder
 }
 
+// janeVM makes the fake msb list jane's VM, stopped, declaring the given secrets (VAR@HOST,HOST).
+func janeVM(t *testing.T, bin string, secrets ...string) {
+	t.Helper()
+	var declared []string
+	for _, s := range secrets {
+		variable, hosts, _ := strings.Cut(s, "@")
+		var exact []string
+		for _, host := range strings.Split(hosts, ",") {
+			exact = append(exact, `{"exact":"`+host+`"}`)
+		}
+		declared = append(declared, `{"env_var":"`+variable+`","allowed_hosts":[`+strings.Join(exact, ",")+`]}`)
+	}
+	os.WriteFile(filepath.Join(bin, "ls.json"), []byte(`[{"name":"jane","created_at":"2026-01-02T03:04:05Z","status":"Stopped"}]`), 0o644)
+	os.WriteFile(filepath.Join(bin, "inspect-jane.json"), []byte(`{"config":{"resources":{"cpus":4,"memory_mib":6144},"network":{"secrets":{"secrets":[`+
+		strings.Join(declared, ",")+`]}}}}`), 0o644)
+}
+
+func record(t *testing.T, folder string) registry.Record {
+	t.Helper()
+	rec, err := registry.ReadRecord(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rec
+}
+
+// A resize that cannot be done is refused before sudo, msb or the record are touched.
 func TestResizeRefusals(t *testing.T) {
-	h, _ := home(t)
+	h, bin := home(t)
 	folder := publishedAgent(t, h)
-	before, _ := os.ReadFile(filepath.Join(folder, "storage.env"))
-	if code, _, errs := run("resize", "jane", "--storage", "40"); code != 1 || !strings.Contains(errs, "the root disk can only grow: jane has 50 GiB") {
-		t.Fatalf("exit %d: %s", code, errs)
+	before := record(t, folder)
+	for name, c := range map[string]struct {
+		args []string
+		code int
+		want string
+	}{
+		"no size":             {[]string{"resize", "jane"}, 2, "at least one new size"},
+		"the Docker disk":     {[]string{"resize", "jane", "--docker", "20"}, 2, "flag provided but not defined: -docker"},
+		"a smaller root disk": {[]string{"resize", "jane", "--storage", "40"}, 1, "the root disk can only grow: jane has 50 GiB"},
+		"an absurd size":      {[]string{"resize", "jane", "--memory", "9223372036854775807"}, 2, "at most"},
+		"an unknown agent":    {[]string{"resize", "nobody", "--memory", "8"}, 2, "nobody"},
+	} {
+		if code, _, errs := run(c.args...); code != c.code || !strings.Contains(errs, c.want) {
+			t.Errorf("%s: exit %d: %s", name, code, errs)
+		}
 	}
 	for _, open := range []string{"current", "reseed/current"} {
 		dir := filepath.Join(h, ".local/state/sandbox-replacements/jane", open)
@@ -239,31 +350,47 @@ func TestResizeRefusals(t *testing.T) {
 		if code, _, errs := run("resize", "jane", "--memory", "8"); code != 1 || !strings.Contains(errs, "stopped partway; finish it first") {
 			t.Fatalf("%s: exit %d: %s", open, code, errs)
 		}
-		os.RemoveAll(dir)
+		os.RemoveAll(filepath.Join(h, ".local/state/sandbox-replacements"))
 	}
-	if code, _, errs := run("resize", "jane", "--memory", "9223372036854775807"); code != 2 || !strings.Contains(errs, "at most") {
-		t.Fatalf("exit %d: %s", code, errs)
+	if after := record(t, folder); after.CPUs != before.CPUs || after.MemoryGiB != before.MemoryGiB || after.RootGiB != before.RootGiB {
+		t.Fatalf("a refused resize changed the record: %+v", after)
 	}
-	if after, _ := os.ReadFile(filepath.Join(folder, "storage.env")); string(after) != string(before) {
-		t.Fatal("a refused resize changed the sizes")
+	if _, err := os.Stat(filepath.Join(bin, "sudo-calls")); err == nil || strings.Contains(msbCalls(bin), "modify") {
+		t.Fatalf("a refused resize asked for sudo or changed the VM:\n%s", msbCalls(bin))
+	}
+}
+
+// The sizes the agent already has are no resize: nothing stops, nothing is asked.
+func TestResizeToTheSameSizesDoesNothing(t *testing.T) {
+	h, bin := home(t)
+	publishedAgent(t, h)
+	janeVM(t, bin)
+	code, out, errs := run("resize", "jane", "--cpu", "4", "--memory", "6", "--storage", "50")
+	if code != 0 || !strings.Contains(out, "already has these sizes: 4 CPUs, 6 GiB memory, 50 GiB root disk, 10 GiB Docker disk") {
+		t.Fatalf("exit %d: %s%s", code, out, errs)
+	}
+	if _, err := os.Stat(filepath.Join(bin, "sudo-calls")); err == nil || msbCalls(bin) != "" {
+		t.Fatalf("asked for sudo or called msb:\n%s", msbCalls(bin))
 	}
 }
 
 // reset asks before it erases anything; --yes answers for a script, and --check never asks.
 // --force alone still asks: it only confirms the machine's budget.
 func TestResetAsksUnlessForcedOrChecking(t *testing.T) {
-	h, _ := home(t)
+	h, bin := home(t)
 	publishedAgent(t, h)
-	t.Setenv("TROUPE_SANDBOXD_DIR", t.TempDir())
 	asked := 0
 	defer func(saved func(context.Context, string) (string, error)) { readLine = saved }(readLine)
 	readLine = func(context.Context, string) (string, error) { asked++; return "n", nil }
-	if code, _, errs := run("reset", "jane"); code != 1 || asked != 1 || !strings.Contains(errs, "jane was not reset") {
+	if code, _, errs := run("reset", "jane"); code != 1 || asked != 1 || !strings.Contains(errs, "jane was not reset") || msbCalls(bin) != "" {
 		t.Fatalf("exit %d, asked %d: %s", code, asked, errs)
 	}
+	// Past the question the reset begins: here it reads the VMs for the budget, and stops on
+	// this fake machine.
 	for _, flag := range []string{"--yes", "--check"} {
+		os.Remove(filepath.Join(bin, "msb-calls"))
 		code, _, errs := run("reset", flag, "jane")
-		if code == 0 || asked != 1 || strings.Contains(errs, "was not reset") || !strings.Contains(errs, "sandboxd") {
+		if code == 0 || asked != 1 || strings.Contains(errs, "was not reset") || !strings.Contains(msbCalls(bin), "msb ls") {
 			t.Fatalf("%s: exit %d, asked %d: %s", flag, code, asked, errs)
 		}
 	}
@@ -392,7 +519,7 @@ func TestAnyKitNameIsAType(t *testing.T) {
 			t.Errorf("%s refused", name)
 		}
 	}
-	for _, name := range []string{"", "-x", "x-", "2x", "a_b", "a.b", "a/b", "null", "no", "on", "y", strings.Repeat("a", 64)} {
+	for _, name := range []string{"", "-x", "x-", "2x", "a_b", "a.b", "a/b", strings.Repeat("a", 64)} {
 		if kitType(name) {
 			t.Errorf("%q accepted", name)
 		}

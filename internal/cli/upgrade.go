@@ -11,27 +11,103 @@ import (
 
 	"github.com/starknet-innovation/troupe/internal/agent"
 	"github.com/starknet-innovation/troupe/internal/budget"
-	"github.com/starknet-innovation/troupe/internal/guard"
 	"github.com/starknet-innovation/troupe/internal/help"
+	"github.com/starknet-innovation/troupe/internal/msb"
 	"github.com/starknet-innovation/troupe/internal/progress"
 	"github.com/starknet-innovation/troupe/internal/published"
 	"github.com/starknet-innovation/troupe/internal/registry"
-	"github.com/starknet-innovation/troupe/internal/sbx"
 	"github.com/starknet-innovation/troupe/internal/secret"
 )
 
 var upgradeHelp = help.Render(help.Command{
-	Summary: "Move an agent onto the newest version of its kit, keeping everything it has.",
+	Summary: "Move an agent onto the newest version of its kit, keeping Hermes's state and the workspace.",
 	Usage:   []string{"upgrade AGENT [flags]"},
-	Args:    []help.Arg{{Name: "AGENT", Desc: "The agent to upgrade, one created from a published kit."}},
+	Args:    []help.Arg{{Name: "AGENT", Desc: "The agent to upgrade."}},
 	Flags:   []help.Flag{{Name: "force", Desc: "Upgrade even over the machine's resource budget.", Default: "ask"}},
 	Notes: []string{
 		"Takes only a newer version of the same MAJOR; a new MAJOR means creating the agent again.",
 		"Replaces the agent's edits to seeded skills and scripts; copies go to ~/.local/state/live-apply/.",
 		"Asks for sudo, then for any key the new version needs.",
-		"If the move stops partway, troupe resize AGENT resumes it; then run troupe upgrade AGENT again.",
+		keptNote,
+		"If it stops partway, run it again: it resumes.",
 	},
 })
+
+// keptNote is what a move into a new VM keeps.
+const keptNote = "Keeps Hermes's state (memory, sessions, skills, settings) and /home/agent/workspace only: the Docker disk and the rest of the root disk start empty."
+
+var rebuildHelp = help.Render(help.Command{
+	Summary: "Move an agent into a new VM on the same kit version, keeping Hermes's state and the workspace.",
+	Usage:   []string{"rebuild AGENT [flags]"},
+	Args:    []help.Arg{{Name: "AGENT", Desc: "The agent to rebuild."}},
+	Flags:   []help.Flag{{Name: "force", Desc: "Rebuild even over the machine's resource budget.", Default: "ask"}},
+	Notes: []string{
+		"For a VM that is damaged but still boots: the same move as an upgrade, with no new version.",
+		keptNote,
+		"Lets the current work finish first, and ends with one model turn. Asks for sudo.",
+		"If it stops partway, run it again: it resumes. It also resumes a stopped upgrade.",
+	},
+})
+
+// rebuildCommand moves the agent into a fresh VM of the kit version it is pinned to.
+func rebuildCommand(e env, args []string) int {
+	force := false
+	rest, code, ok := subcommand(e, "rebuild", rebuildHelp, args, func(set *flag.FlagSet) {
+		set.BoolVar(&force, "force", false, "")
+	})
+	if !ok {
+		return code
+	}
+	if len(rest) != 1 {
+		return usageError(e, rebuildHelp, "rebuild: name one agent")
+	}
+	if err := known(e, rest[0]); err != nil {
+		return fail(e, err)
+	}
+	return move(e, "rebuild", rest[0], askBudget(force))
+}
+
+// move is agent.Migrate onto the version the agent's record pins, or the rest of a move that
+// stopped partway, then the last step of the upgrade it belongs to, if any.
+func move(e env, command, name string, mode budgetMode) int {
+	if code := runTransaction(e, command, name, mode, func(a *agent.Agent, o agent.RecreateOptions) error {
+		return a.Migrate(e.ctx, o)
+	}); code != 0 {
+		return code
+	}
+	rec, err := e.registry().Record(name)
+	if err != nil {
+		return fail(e, err)
+	}
+	if mark := upgradeMark(name); mark != markSeeds && mark != markMove(rec.Reference) {
+		return 0 // no upgrade, or one that stopped before it pinned its version
+	}
+	if err := markUpgrade(name, markSeeds); err != nil {
+		return fail(e, err)
+	}
+	return finishUpgrade(e, command, name)
+}
+
+// An upgrade under way leaves a mark: "move REFERENCE" from before that version is pinned until
+// the agent is in its new VM, then "seeds" until its seeded skills are the new version's. A run
+// stopped at any point is finished by the next.
+const markSeeds = "seeds"
+
+func markMove(reference string) string { return "move " + reference }
+
+func markPath(name string) string { return agent.LogFile(name, "upgrade-pending") }
+
+func upgradeMark(name string) string {
+	data, _ := os.ReadFile(markPath(name))
+	return string(data)
+}
+
+func markUpgrade(name, mark string) error {
+	if err := os.MkdirAll(filepath.Dir(markPath(name)), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(markPath(name), []byte(mark), 0o600)
+}
 
 func upgradeCommand(e env, args []string) int {
 	force := false
@@ -48,27 +124,25 @@ func upgradeCommand(e env, args []string) int {
 	if err := known(e, name); err != nil {
 		return fail(e, err)
 	}
-	reg, _, err := e.registry()
-	if err != nil {
-		return fail(e, err)
-	}
+	reg := e.registry()
 	folder, err := reg.Folder(name)
 	if err != nil {
 		return fail(e, err)
 	}
-	if filepath.Dir(folder) != filepath.Join(reg.Data, "agents") {
-		return fail(e, fmt.Errorf("%s was not created from a published kit: its kit is its own folder (%s)", name, folder))
-	}
-	if agent.Open(name) {
-		return fail(e, fmt.Errorf("an earlier run on %s stopped partway; finish it first (troupe resize %s resumes a move)", name, name))
-	}
-	current, err := readSource(folder)
+	current, err := reg.Record(name)
 	if err != nil {
 		return fail(e, err)
 	}
 	a, err := lifecycleAgent(e, "upgrade", name, true)
 	if err != nil {
 		return fail(e, err)
+	}
+	mark := upgradeMark(name)
+	// A move that stopped partway, or that was pinned and never began, resumes on the version it
+	// pinned, before anything else.
+	if agent.Open(name) || mark == markMove(current.Reference) {
+		a.Printer.Print("upgrade", progress.Info, "Resuming the move that stopped partway")
+		return move(e, "upgrade", name, askBudget(force))
 	}
 	// The budget first (the agent keeps its sizes), then sudo: a declined confirmation asks
 	// for nothing.
@@ -94,13 +168,11 @@ func upgradeCommand(e env, args []string) int {
 		return fail(e, err)
 	}
 	defer logFile.Close()
-	docker := published.Docker{Log: sbx.LogWriter(logFile)}
-	runner := sbx.Runner{Paths: guard.Default(), Log: logPath}
-	pending := agent.LogFile(name, "upgrade-seeds-pending")
+	docker := published.Docker{Log: msb.LogWriter(logFile)}
 	repository := current.Reference[:strings.LastIndex(current.Reference, ":")]
 	host, _, _ := strings.Cut(repository, "/")
 	a.Printer.Print("kit", progress.Started, "Finding the latest "+repository+" kit")
-	img, err := resolve(e, a.Printer, docker, runner, repository, host)
+	img, err := resolve(e, docker, repository, host)
 	if err != nil {
 		return a.Report(agent.Failure{Step: "kit", Class: err.Error()})
 	}
@@ -111,7 +183,10 @@ func upgradeCommand(e env, args []string) int {
 		return a.Report(agent.Failure{Step: "kit", Class: err.Error()})
 	case same:
 		a.Printer.Print("upgrade", progress.Info, fmt.Sprintf("%s is already on %s %s, the latest", a.Printer.Agent, img.Type, on))
-		return alreadyLatest(e, a, name, pending)
+		if mark == markSeeds {
+			return finishUpgrade(e, "upgrade", name)
+		}
+		return 0
 	}
 	newKit, err := docker.Extract(e.ctx, reg.Data, img)
 	if err != nil {
@@ -123,72 +198,72 @@ func upgradeCommand(e env, args []string) int {
 	if err := sameSlackApp(oldKit, newKit); err != nil {
 		return a.Report(agent.Failure{Step: "kit", Class: err.Error()})
 	}
-	if err := upgradeKeys(e, a, folder, newKit, name, current, runner); err != nil {
+	added, err := upgradeKeys(e, a, newKit, name, current)
+	if err != nil {
 		if errors.Is(err, secret.ErrInterrupted) {
 			return a.Report(agent.ErrInterrupted)
 		}
 		return a.Report(agent.Failure{Step: "keys", Class: err.Error()})
 	}
 
-	restore, err := published.Repin(folder, current.Reference, img)
+	// The version and the services only it declares are pinned in one write, and undone in one:
+	// the record never names a service its kit lacks.
+	if err := markUpgrade(name, markMove(img.Reference)); err != nil {
+		return fail(e, err)
+	}
+	restore, err := published.Change(folder, func(rec *registry.Record) {
+		rec.Reference, rec.Version = img.Reference, img.Version
+		rec.Services = append(rec.Services, added...)
+	})
 	if err != nil {
 		return fail(e, err)
 	}
-	if err := writePending(pending); err != nil {
-		restore()
-		return fail(e, err)
-	}
 	a.Printer.Print("upgrade", progress.Info, fmt.Sprintf("%s pinned to %s %s", a.Printer.Agent, img.Type, img.Version))
-	result := runTransaction(e, "upgrade", name, skipBudget, func(a *agent.Agent, o agent.RecreateOptions) error {
-		o.Label = "upgrade"
-		return a.Migrate(e.ctx, o)
-	})
-	if result != 0 {
-		// A move that never began leaves the agent on its old version; one that began resumes
-		// on the new one with troupe resize, and its seeds are applied by troupe upgrade again.
-		if !agent.Open(name) {
+	if code := move(e, "upgrade", name, skipBudget); code != 0 {
+		// A move that never began leaves the agent on its old version; one that began, or was
+		// done, is finished on the new one when troupe upgrade runs again.
+		if !agent.Open(name) && upgradeMark(name) == markMove(img.Reference) {
 			restore()
-			os.Remove(pending)
+			os.Remove(markPath(name))
 		}
-		return result
-	}
-	if code := finishUpgrade(e, a, name, pending); code != 0 {
 		return code
 	}
 	a.Printer.Print("upgrade", progress.OK, fmt.Sprintf("%s is on %s %s", a.Printer.Agent, img.Type, img.Version))
 	return 0
 }
 
-// alreadyLatest is an upgrade with no newer version: the agent is left as it is (its lessons
-// cannot be in a version yet), unless the last upgrade stopped before its seed step (a move
-// finished by resize, or a seed step that failed), which is finished now.
-func alreadyLatest(e env, a *agent.Agent, name, pending string) int {
-	if _, err := os.Stat(pending); err != nil {
-		return 0
-	}
-	return finishUpgrade(e, a, name, pending)
-}
-
 // finishUpgrade is an upgrade's last step, after the move: the agent's seeded skills and
-// scripts become the new version's. pending, written when the new version was pinned, is
-// removed only once they match, so a rerun on the same version finishes a stopped upgrade
-// and otherwise leaves the agent as it is.
-func finishUpgrade(e env, a *agent.Agent, name, pending string) int {
-	reg, _, err := e.registry()
+// scripts become the new version's. The mark goes only once they match.
+func finishUpgrade(e env, command, name string) int {
+	a, err := lifecycleAgent(e, command, name, true)
 	if err != nil {
 		return fail(e, err)
 	}
-	kits, err := reg.Kits(name)
+	seeds, err := agentSeeds(e, name)
 	if err != nil {
 		return fail(e, err)
 	}
-	if code := a.Report(a.ApplySeeds(e.ctx, agent.Seeds{Kits: kits})); code != 0 {
+	if code := a.Report(a.ApplySeeds(e.ctx, seeds)); code != 0 {
 		return code
 	}
-	if err := os.Remove(pending); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(markPath(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fail(e, err)
 	}
 	return 0
+}
+
+// agentSeeds are the seeds an agent's home is composed from: its kit's, then its own.
+func agentSeeds(e env, name string) (agent.Seeds, error) {
+	reg := e.registry()
+	base, err := reg.Base(name)
+	if err != nil {
+		return agent.Seeds{}, err
+	}
+	folder, err := reg.Folder(name)
+	if err != nil {
+		return agent.Seeds{}, err
+	}
+	return agent.Seeds{Kits: []string{base, folder}}, nil
 }
 
 // upgradeStep is the version rule: the latest equal to the agent's is nothing to move (same);
@@ -229,52 +304,36 @@ func sameSlackApp(oldKit, newKit string) error {
 }
 
 // upgradeKeys asks for and stores every key the new version requires that the agent lacks, and
-// records it. A missing native key (one its sbxenv.yaml would bind) or Slack token is refused:
-// a move cannot add a binding or a Slack app.
-func upgradeKeys(e env, a *agent.Agent, folder, newKit, name string, current source, runner sbx.Runner) error {
+// returns their services for the record: the new VM is created with them. Until the new version
+// is pinned a stored key is only a file no service names. A missing Slack token is refused: a
+// move cannot add a Slack app.
+func upgradeKeys(e env, a *agent.Agent, newKit, name string, current registry.Record) (added []string, err error) {
 	declared, err := secret.KitServices(newKit)
 	if err != nil {
-		return err
-	}
-	natives, err := registry.SecretsIn(folder)
-	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, s := range declared {
-		if !s.Required || contains(current.Services, s.Name) || contains(natives, s.Name) {
+		if !s.Required || contains(current.Services, s.Name) {
 			continue
 		}
-		if s.Delivery != "placeholder" || s.Slack {
-			return fmt.Errorf("the new version requires a %s key %s cannot be given in place; recreate the agent", s.Name, a.Printer.Agent)
+		if s.Slack {
+			return nil, fmt.Errorf("the new version requires a %s key %s cannot be given in place; recreate the agent", s.Name, a.Printer.Agent)
 		}
 		if s.Help != "" {
 			a.Printer.Print("keys", progress.Info, s.Help)
 		}
-		value, err := secret.TerminalReader(e.ctx)(s.Prompt + " (hidden): ")
+		value, err := readSecret(e.ctx)(s.Prompt + " (hidden): ")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if len(strings.TrimSpace(string(value))) == 0 {
-			return fmt.Errorf("%s is required by the new version", s.Name)
+			return nil, fmt.Errorf("%s is required by the new version", s.Name)
 		}
-		svc := secret.Service{Name: s.Name, Placeholder: true, Env: s.Env, Hosts: s.Hosts,
-			Value: strings.ReplaceAll(s.Placeholder, "{agent}", name)}
-		store := &secret.Store{Agent: name, Services: []secret.Service{svc}, Root: secret.DefaultRoot(), Runner: runner,
-			ReadSecret: func(string) ([]byte, error) { return value, nil }}
-		if _, _, err := store.Set(e.ctx, s.Name); err != nil {
-			return err
+		if err := storeKey(e, s, value, name); err != nil {
+			return nil, err
 		}
-		if err := addService(folder, s.Name); err != nil {
-			return err
-		}
+		added = append(added, s.Name)
 		a.Printer.Print("keys", progress.OK, s.Name+" stored")
 	}
-	return nil
-}
-
-func writePending(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(path, nil, 0o600)
+	return added, nil
 }

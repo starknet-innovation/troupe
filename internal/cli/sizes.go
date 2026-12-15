@@ -48,11 +48,15 @@ const minMaxDiskGiB = 10
 // sizeFlags are create's and resize's size flags.
 type sizeFlags struct{ cpu, memory, storage, docker size }
 
-func (f *sizeFlags) register(set *flag.FlagSet) {
+// register defines the size flags; docker is false where the Docker disk cannot be chosen (a
+// resize: microsandbox cannot resize a disk a VM owns).
+func (f *sizeFlags) register(set *flag.FlagSet, docker bool) {
 	set.Var(&f.cpu, "cpu", "")
 	set.Var(&f.memory, "memory", "")
 	set.Var(&f.storage, "storage", "")
-	set.Var(&f.docker, "docker", "")
+	if docker {
+		set.Var(&f.docker, "docker", "")
+	}
 }
 
 func (f sizeFlags) given() bool {
@@ -171,7 +175,7 @@ func roomError(resource string, got int, unit string) error {
 	if got < 0 {
 		return fmt.Errorf("max %s: this machine's %s could not be read", resource, resource)
 	}
-	return fmt.Errorf("max %s: this machine has %d%s left for an agent, after its reserves and the running sandboxes", resource, got, unit)
+	return fmt.Errorf("max %s: this machine has %d%s left for an agent, after its reserves and the running VMs", resource, got, unit)
 }
 
 // describe is the sizes as the progress line shows them, marking each one max chose.

@@ -13,12 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/starknet-innovation/troupe/internal/agent"
 	"github.com/starknet-innovation/troupe/internal/config"
 	"github.com/starknet-innovation/troupe/internal/progress"
 	"github.com/starknet-innovation/troupe/internal/published"
-	"github.com/starknet-innovation/troupe/internal/registry"
-	"github.com/starknet-innovation/troupe/internal/sbx"
 )
 
 var (
@@ -165,7 +162,7 @@ func TestAnAgentsSettingsComeFromTheKitTemplateAndItsSlackAnswers(t *testing.T) 
 	}
 }
 
-// A setting may not set a line the kit's template already sets, or a placeholder's variable.
+// A setting may not set a line the kit's template already sets, or a service's variable.
 func TestAKitSettingCannotShadowTheKitsOwnLines(t *testing.T) {
 	kit := kitWithSlack(t)
 	write := func(env string) {
@@ -180,10 +177,10 @@ func TestAKitSettingCannotShadowTheKitsOwnLines(t *testing.T) {
 		t.Fatal("a template line accepted")
 	}
 	os.WriteFile(filepath.Join(kit, "services.json"), []byte(`{"services":[
- {"name":"starkscan","prompt":"Starkscan","delivery":"placeholder","env":"STARKSCAN_API_KEY","hosts":["api.starkscan.co"],"placeholder":"sbx-starkscan-{agent}"}]}`), 0o644)
-	write("STARKSCAN_API_KEY")
+ {"name":"search","prompt":"Search","env":"SEARCH_API_KEY","hosts":["search.example.com"]}]}`), 0o644)
+	write("SEARCH_API_KEY")
 	if _, err := kitSettings(kit); err == nil {
-		t.Fatal("a placeholder's variable accepted")
+		t.Fatal("a service's variable accepted")
 	}
 	if settings, err := kitSettings(t.TempDir()); err != nil || settings != nil {
 		t.Fatalf("a kit without settings: %v %v", settings, err)
@@ -228,77 +225,6 @@ func TestKitSettingsAreAskedAndMatchTheirPattern(t *testing.T) {
 		if _, err := askSettings(e, printer, []published.Setting{{Env: "ANY", Prompt: "Any", Pattern: ".*"}}); err == nil {
 			t.Fatalf("%q accepted", answer)
 		}
-	}
-}
-
-func TestAddServiceRecordsAKitServiceOnce(t *testing.T) {
-	folder := t.TempDir()
-	os.WriteFile(filepath.Join(folder, "source.json"), []byte(`{"reference":"ghcr.io/x/coder:1.3.1","type":"coder","services":["slack-bot"]}`), 0o600)
-	for i := 0; i < 2; i++ {
-		if err := addService(folder, "starkscan"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	s, err := readSource(folder)
-	if err != nil || strings.Join(s.Services, ",") != "slack-bot,starkscan" || s.Type != "coder" {
-		t.Fatalf("%+v %v", s, err)
-	}
-	_ = registry.Registry{}
-}
-
-// A published agent's store holds the kit's natives it declares and only the placeholder
-// services it was given keys for; another service joins once secret set records it.
-func TestAPublishedAgentWiresOnlyTheServicesItWasGiven(t *testing.T) {
-	h, _ := home(t)
-	ref := "ghcr.io/example/coder:1.3.1"
-	data := filepath.Join(h, ".local/share/troupe")
-	kit := filepath.Join(data, "kits", "coder-1.3.1")
-	folder := filepath.Join(data, "agents/jane")
-	for name, text := range map[string]string{
-		filepath.Join(kit, "kit.json"): `{"reference":"` + ref + `","type":"coder","version":"1.3.1","hermes":"0.22.2"}`,
-		filepath.Join(kit, "services.json"): `{"services":[
- {"name":"venice","prompt":"Venice","required":true,"delivery":"native","domains":["api.venice.ai"]},
- {"name":"slack-bot","prompt":"bot","required":true,"slack":true,"delivery":"placeholder","env":"SLACK_BOT_TOKEN","hosts":["slack.com"],"placeholder":"sbx-cs-{agent}-slack-bot"},
- {"name":"starkscan","prompt":"Starkscan","required":false,"delivery":"placeholder","env":"STARKSCAN_API_KEY","hosts":["api.starkscan.co"],"placeholder":"sbx-starkscan-{agent}"}]}`,
-		filepath.Join(folder, "sbxenv.yaml"): "schemaVersion: \"1\"\nname: jane\nagent: coder\n\nkits:\n  - \"" + ref + "\"\n  - \".\"\n\nsecrets:\n  venice:\n    command: x\n",
-		filepath.Join(folder, "source.json"): `{"reference":"` + ref + `","type":"coder","services":["slack-bot"]}`,
-	} {
-		os.MkdirAll(filepath.Dir(name), 0o700)
-		os.WriteFile(name, []byte(text), 0o600)
-	}
-	e := env{ctx: context.Background(), out: &bytes.Buffer{}, err: &bytes.Buffer{}}
-	names := func() string {
-		store, err := agentStore(e, "jane", &agent.Agent{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		var found []string
-		for _, s := range store.Services {
-			found = append(found, s.Name)
-		}
-		return strings.Join(found, ",")
-	}
-	if got := names(); got != "venice,slack-bot" {
-		t.Fatalf("services %s", got)
-	}
-	// secret set: the kit's service joins the store at once, the record only after the key.
-	store, _ := agentStore(e, "jane", &agent.Agent{})
-	folder2, err := kitService(e, "jane", "starkscan", store)
-	if err != nil || folder2 != folder || store.Services[len(store.Services)-1].Name != "starkscan" {
-		t.Fatalf("kitService %q %v", folder2, err)
-	}
-	if got := names(); got != "venice,slack-bot" {
-		t.Fatalf("recorded before the key was stored: %s", got)
-	}
-	if err := addService(folder2, "starkscan"); err != nil {
-		t.Fatal(err)
-	}
-	if got := names(); got != "venice,slack-bot,starkscan" {
-		t.Fatalf("after recording: %s", got)
-	}
-	// A name the kit does not declare is never added.
-	if folder3, err := kitService(e, "jane", "other", store); err != nil || folder3 != "" {
-		t.Fatalf("other %q %v", folder3, err)
 	}
 }
 
@@ -348,9 +274,10 @@ func TestTheManagerIsAskedAfterASkippedSlackKey(t *testing.T) {
 	defer func(saved func(context.Context, string) (string, error)) { readLine = saved }(readLine)
 	defer func(saved func(context.Context) func(string) ([]byte, error)) { readSecret = saved }(readSecret)
 	kit := kitWithSlack(t)
+	h, _ := home(t)
 	os.WriteFile(filepath.Join(kit, "services.json"), []byte(`{"services":[
- {"name":"slack-bot","prompt":"Bot","required":false,"slack":true,"delivery":"placeholder","env":"SLACK_BOT_TOKEN","hosts":["slack.com"],"placeholder":"p-{agent}"},
- {"name":"other","prompt":"Other","required":false,"delivery":"native","domains":["api.example.com"]}]}`), 0o644)
+ {"name":"slack-bot","prompt":"Bot","required":false,"slack":true,"env":"SLACK_BOT_TOKEN","hosts":["slack.com"]},
+ {"name":"other","prompt":"Other","required":false,"env":"OTHER_API_KEY","hosts":["api.example.com"]}]}`), 0o644)
 	var prompts []string
 	readSecret = func(context.Context) func(string) ([]byte, error) {
 		return func(prompt string) ([]byte, error) { prompts = append(prompts, prompt); return nil, nil }
@@ -362,9 +289,12 @@ func TestTheManagerIsAskedAfterASkippedSlackKey(t *testing.T) {
 	var out bytes.Buffer
 	printer := &progress.Printer{Agent: "Jane", Out: &out, Err: &out, Now: time.Now}
 	t.Chdir(t.TempDir())
-	k, err := askKeys(env{ctx: context.Background(), out: &out, err: &out}, printer, kit, "jane", "Jane", false, sbx.Runner{})
-	if err != nil || k.slackManager != "U0MANAGER1" || len(k.natives)+len(k.placeholders) != 0 {
+	k, err := askKeys(env{ctx: context.Background(), out: &out, err: &out}, printer, kit, "jane", "Jane", false)
+	if err != nil || k.slackManager != "U0MANAGER1" || len(k.services) != 0 {
 		t.Fatalf("%+v %v", k, err)
+	}
+	if _, err := os.Stat(filepath.Join(h, ".local/state/credentials/jane")); err == nil {
+		t.Fatal("a skipped key was stored")
 	}
 	if len(prompts) != 3 || !strings.HasPrefix(prompts[1], "Manager's Slack member ID") {
 		t.Fatalf("prompts %q", prompts)

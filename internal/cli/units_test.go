@@ -47,22 +47,15 @@ func TestUnitsCallOnlyExistingCommands(t *testing.T) {
 	}
 }
 
-func TestDaemonUnitWaitsForTheProbe(t *testing.T) {
-	daemon, err := fillUnit("sbx-daemon.service", "/opt/bin/troupe", "operator", "/home/operator")
-	if err != nil || !strings.Contains(daemon, "\nExecStartPost=/opt/bin/troupe guard probe --wait 75s\n") {
-		t.Fatalf("daemon unit does not wait for the probe (%v)", err)
-	}
-}
-
 func TestUnitsRefuseRootTemporaryBinariesAndUnknownNames(t *testing.T) {
 	old := geteuid
 	geteuid = func() int { return 0 }
-	if _, err := renderUnit("sbx-daemon.service"); err == nil {
+	if _, err := renderUnit("hermes-vm@.service"); err == nil {
 		t.Error("rendered as root")
 	}
 	geteuid = old
 	// go test runs this binary from a temporary build folder: exactly the case to refuse.
-	if _, err := renderUnit("sbx-daemon.service"); err == nil || !strings.Contains(err.Error(), "temporary folder") {
+	if _, err := renderUnit("hermes-vm@.service"); err == nil || !strings.Contains(err.Error(), "temporary folder") {
 		t.Errorf("rendered from a temporary binary: %v", err)
 	}
 	if _, err := renderUnit("other.service"); err == nil {
@@ -84,23 +77,26 @@ func TestTransientBinaryPaths(t *testing.T) {
 	}
 }
 
-// The start condition (skip a suspended agent) runs before anything that could touch the guest.
-func TestGatewayStartConditionPrecedesTheProbeAndStart(t *testing.T) {
-	text, err := fillUnit("hermes-gateway@.service", "/opt/bin/troupe", "operator", "/home/operator")
+// The VM's unit starts and stops the VM through troupe, which gives msb the keys at that
+// moment: the unit holds no key, no credential and no start condition.
+func TestVMUnitStartsAndStopsThroughTroupeAndHoldsNoKey(t *testing.T) {
+	text, err := fillUnit("hermes-vm@.service", "/opt/bin/troupe", "operator", "/home/operator")
 	if err != nil {
 		t.Fatal(err)
 	}
-	condition, pre, start := strings.Index(text, "\nExecCondition="), strings.Index(text, "\nExecStartPre="), strings.Index(text, "\nExecStart=")
-	if condition < 0 || !(condition < pre && pre < start) {
-		t.Fatalf("order: condition %d, pre %d, start %d", condition, pre, start)
-	}
 	for _, want := range []string{
-		"\nExecCondition=/opt/bin/troupe guard check %i\n",
-		"\nExecStartPre=/opt/bin/troupe guard probe\n",
-		"\nExecStop=/opt/bin/troupe gateway stop %i\n",
+		"\nType=forking\n",
+		"\nExecStart=/opt/bin/troupe vm start %i\n",
+		"\nExecStop=/opt/bin/troupe vm stop %i\n",
+		"\nRestart=always\n",
 	} {
 		if !strings.Contains(text, want) {
-			t.Errorf("gateway unit lacks %q", strings.TrimSpace(want))
+			t.Errorf("the VM unit lacks %q", strings.TrimSpace(want))
+		}
+	}
+	for _, never := range []string{"LoadCredential", "SetCredential", "Environment", "ExecCondition", "guard", "sbx", "_KEY", "_TOKEN"} {
+		if strings.Contains(text, never) {
+			t.Errorf("the VM unit holds %q", never)
 		}
 	}
 }

@@ -37,16 +37,18 @@ func TestDisplayNameReadsTheRecordedName(t *testing.T) {
 	reg := registry.Registry{Data: data}
 	folder := filepath.Join(data, "agents", "mr-doyle")
 	os.MkdirAll(folder, 0o700)
-	os.WriteFile(filepath.Join(folder, "source.json"), []byte(`{"display_name":"Mr. Doyle"}`), 0o600)
+	rec := registry.Record{Reference: "registry.example/kits/coder:2.0.1", Type: "coder", Version: "2.0.1", DisplayName: "Mr. Doyle", CPUs: 4, MemoryGiB: 6, RootGiB: 50}
+	registry.WriteRecord(folder, rec)
 	if got := displayName(reg, "mr-doyle"); got != "Mr. Doyle" {
 		t.Fatalf("got %q", got)
 	}
 	// A record whose name would make another ID is not this agent's: the ID is shown instead.
-	os.WriteFile(filepath.Join(folder, "source.json"), []byte(`{"display_name":"Someone Else"}`), 0o600)
+	rec.DisplayName = "Someone Else"
+	registry.WriteRecord(folder, rec)
 	if got := displayName(reg, "mr-doyle"); got != "Mr-doyle" {
 		t.Fatalf("got %q", got)
 	}
 	if got := displayName(reg, "grace-like"); got != "Grace-like" {
-		t.Fatalf("a local agent: got %q", got)
+		t.Fatalf("an agent without a record: got %q", got)
 	}
 }

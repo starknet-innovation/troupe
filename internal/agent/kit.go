@@ -11,49 +11,39 @@ import (
 	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/starknet-innovation/troupe/internal/guest"
 	"github.com/starknet-innovation/troupe/internal/registry"
 )
 
-// Kit is everything a recreate reads from an agent's kits, read and checked once.
+// Kit is everything troupe reads from an agent's folder and its kit's, read and checked once.
 type Kit struct {
 	Agent        string
 	Base, Folder string
-	// Hermes is the Hermes version the base kit's dockerfile names (ARG HERMES_VERSION); CPUs
-	// and MemoryGiB the agent's declared VM size.
+	// Reference is the kit, pinned (REGISTRY/TYPE:VERSION); Hermes, the Hermes version its
+	// image's label names. The sizes are the agent's own (its record).
+	Reference    string
 	Hermes       string
 	CPUs         int
 	MemoryGiB    int
 	RootGiB      int
 	DockerGiB    int
-	StorageEnv   []string // DOCKER_SANDBOXES_*_SIZE for sbx env create
 	Seeds        []guest.File
 	Manifest     []byte // {"sha256": {path: hash}} of every composed seed
 	ConfigSHA    string
-	Declarations string // one hash of the files the VM is created from
+	Declarations string // one hash of the records the VM is created from
 	Slack        *SlackKit
-	SeedCheck    *guest.File // the base kit's tools/seed-check.py, sent as kit/seed-check.py
-	Setup        *guest.File // the base kit's tools/setup.py
-	// Reference is a published base kit's pinned reference (REGISTRY/TYPE:VERSION); empty
-	// for a local base kit folder.
-	Reference    string
-	sbxenv, size string
-	// The v3 kit files sbx builds the VM's image from: each kit's descriptor, dockerfile and
-	// .dockerignore.
-	baseDescriptor, baseDockerfile, baseIgnore string
-	descriptor, dockerfile, ignore             string
+	SeedCheck    *guest.File // the kit's tools/seed-check.py, sent as kit/seed-check.py
+	Setup        *guest.File // the kit's tools/setup.py
 }
 
-// SlackKit is the base kit's Slack workspace (slack.env) and boundary channels. The agent's
+// SlackKit is the agent's Slack workspace (its slack.env) and this machine's boundary channels. The agent's
 // manager, allowlist and home are in its .env, live state the manager changes by telling it.
 type SlackKit struct {
 	Team, Public, Private string
 	Scopes                []string
-	// File is the slack.env these came from. A published agent keeps its own in its folder,
-	// where its workspace is recorded at its first Slack setup.
+	// File is the agent's slack.env, where its workspace is recorded at its first Slack setup.
 	File string
 }
 
@@ -61,64 +51,33 @@ type SlackKit struct {
 const seedLimit = 64 << 20
 
 var (
-	slackID      = regexp.MustCompile(`\b[TUWCD]0[A-Z0-9]{8,}\b`)
-	teamID       = regexp.MustCompile(`^T[A-Z0-9]+$`)
-	channelID    = regexp.MustCompile(`^C[A-Z0-9]+$`)
-	memberID     = regexp.MustCompile(`^[UW][A-Z0-9]+$`)
-	gibSize      = regexp.MustCompile(`^([1-9][0-9]*)g$`)
-	envLine      = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*=`)
-	plainSetting = regexp.MustCompile(`^\s*([a-z]+):\s*"?([^"#\s]+)"?\s*(#.*)?$`)
-	hermesArg    = regexp.MustCompile(`^ARG HERMES_VERSION=([0-9]+\.[0-9]+\.[0-9]+)$`)
-	semver       = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+	slackID   = regexp.MustCompile(`\b[TUWCD]0[A-Z0-9]{8,}\b`)
+	teamID    = regexp.MustCompile(`^T[A-Z0-9]{1,31}$`)
+	channelID = regexp.MustCompile(`^C[A-Z0-9]+$`)
+	memberID  = regexp.MustCompile(`^[UW][A-Z0-9]+$`)
+	envLine   = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*=`)
+	semver    = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
 )
 
 // ReadKit composes the agent's seeds and runs the generic checks every kit must pass: no path
-// from two kits, a well-formed .env and, for Slack kits, well-formed Slack IDs, a manager on the
+// from both the kit and the agent, a well-formed .env and, for Slack kits, well-formed Slack IDs, a manager on the
 // allowlist, the home not a boundary channel and no Slack ID in SOUL.md or the skills (Slack IDs live in
 // config only; the model never needs one). Kit-specific rules run in a VM (tools/seed-check.py).
 func ReadKit(reg registry.Registry, agent string) (*Kit, error) {
-	kits, err := reg.Kits(agent)
+	rec, err := reg.Record(agent)
 	if err != nil {
 		return nil, err
 	}
-	k := &Kit{Agent: agent, Base: kits[0], Folder: kits[len(kits)-1]}
-	k.sbxenv = filepath.Join(k.Folder, "sbxenv.yaml")
-	k.size = filepath.Join(k.Folder, "storage.env")
-	k.baseDescriptor = registry.Descriptor(k.Base)
-	k.baseDockerfile = filepath.Join(k.Base, filepath.Base(k.Base)+".dockerfile")
-	k.baseIgnore = filepath.Join(k.Base, ".dockerignore")
-	k.descriptor = registry.Descriptor(k.Folder)
-	k.dockerfile = filepath.Join(k.Folder, filepath.Base(k.Folder)+".dockerfile")
-	k.ignore = filepath.Join(k.Folder, ".dockerignore")
-	if published, err := registry.ReadPublished(k.Base); err == nil {
-		// A published base: troupe's record of it stands in for its recipe files, which the
-		// image does not carry, and names the Hermes version the image's label gave.
-		if !semver.MatchString(published.Hermes) {
-			return nil, fmt.Errorf("%s: no Hermes version", filepath.Join(k.Base, registry.PublishedFile))
-		}
-		k.Hermes, k.Reference = published.Hermes, published.Reference
-		k.baseDescriptor = filepath.Join(k.Base, registry.PublishedFile)
-		k.baseDockerfile, k.baseIgnore = "", ""
-	} else if k.Hermes, err = hermesVersion(k.baseDockerfile); err != nil {
-		return nil, err
-	}
-	cpus, err := setting(k.sbxenv, "cpus")
+	k := &Kit{Agent: agent, Base: registry.KitFolder(reg.Data, rec.Reference), Folder: filepath.Join(reg.Data, "agents", agent),
+		Reference: rec.Reference, CPUs: rec.CPUs, MemoryGiB: rec.MemoryGiB, RootGiB: rec.RootGiB, DockerGiB: rec.DockerGiB}
+	published, err := registry.ReadPublished(k.Base)
 	if err != nil {
 		return nil, err
 	}
-	if k.CPUs, err = strconv.Atoi(cpus); err != nil || k.CPUs < 1 {
-		return nil, fmt.Errorf("%s: cpus must be a whole number", k.sbxenv)
+	if !semver.MatchString(published.Hermes) {
+		return nil, fmt.Errorf("%s: no Hermes version", filepath.Join(k.Base, registry.PublishedFile))
 	}
-	memory, err := setting(k.sbxenv, "memory")
-	if err != nil {
-		return nil, err
-	}
-	if k.MemoryGiB, err = gib(memory); err != nil {
-		return nil, fmt.Errorf("%s: memory must be whole gigabytes, such as 12g", k.sbxenv)
-	}
-	if err := k.readStorage(); err != nil {
-		return nil, err
-	}
+	k.Hermes = published.Hermes
 	seeds, err := reg.Compose(agent)
 	if err != nil {
 		return nil, err
@@ -156,92 +115,6 @@ func ReadKit(reg registry.Registry, agent string) (*Kit, error) {
 	}
 	k.Declarations, err = k.declarations()
 	return k, err
-}
-
-// Setting reads one plain key: value line of a kit file (sbxenv.yaml).
-func Setting(path, key string) (string, error) { return setting(path, key) }
-
-// StorageEnv reads a storage.env as the DOCKER_SANDBOXES_*_SIZE values sbx env create takes.
-func StorageEnv(path string) ([]string, error) {
-	k := &Kit{size: path}
-	if err := k.readStorage(); err != nil {
-		return nil, err
-	}
-	return k.StorageEnv, nil
-}
-
-// setting reads the first `key: value` line of a YAML file, without a YAML library.
-func setting(path, key string) (string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if m := plainSetting.FindStringSubmatch(line); m != nil && m[1] == key {
-			return m[2], nil
-		}
-	}
-	return "", fmt.Errorf("%s: no %s", path, key)
-}
-
-// hermesVersion reads the Hermes version a workload dockerfile names: exactly one line
-// ARG HERMES_VERSION=MAJOR.MINOR.PATCH. A bare ARG HERMES_VERSION only brings that global
-// value into a build stage (Dockerfile scoping), so it names nothing and is skipped.
-func hermesVersion(dockerfile string) (string, error) {
-	data, err := os.ReadFile(dockerfile)
-	if err != nil {
-		return "", err
-	}
-	found := ""
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "ARG HERMES_VERSION") || line == "ARG HERMES_VERSION" {
-			continue
-		}
-		m := hermesArg.FindStringSubmatch(line)
-		if m == nil || found != "" {
-			found = ""
-			break
-		}
-		found = m[1]
-	}
-	if found == "" {
-		return "", fmt.Errorf("%s: name Hermes with exactly one line ARG HERMES_VERSION=MAJOR.MINOR.PATCH", dockerfile)
-	}
-	return found, nil
-}
-
-func gib(text string) (int, error) {
-	m := gibSize.FindStringSubmatch(text)
-	if m == nil {
-		return 0, errors.New("not whole gigabytes")
-	}
-	return strconv.Atoi(m[1])
-}
-
-// readStorage reads storage.env: the root disk size, and the Docker disk size when the VM
-// runs Docker. sbx gets these values only (internal/sbx drops any inherited ones).
-func (k *Kit) readStorage() error {
-	values, err := envFile(k.size)
-	if err != nil {
-		return err
-	}
-	for key := range values {
-		if key != "DOCKER_SANDBOXES_ROOT_SIZE" && key != "DOCKER_SANDBOXES_DOCKER_SIZE" {
-			return fmt.Errorf("%s: unexpected setting %s", k.size, key)
-		}
-	}
-	if k.RootGiB, err = gib(values["DOCKER_SANDBOXES_ROOT_SIZE"]); err != nil {
-		return fmt.Errorf("%s: DOCKER_SANDBOXES_ROOT_SIZE must be whole gigabytes, such as 200g", k.size)
-	}
-	k.StorageEnv = []string{"DOCKER_SANDBOXES_ROOT_SIZE=" + values["DOCKER_SANDBOXES_ROOT_SIZE"]}
-	if docker, ok := values["DOCKER_SANDBOXES_DOCKER_SIZE"]; ok {
-		if k.DockerGiB, err = gib(docker); err != nil {
-			return fmt.Errorf("%s: DOCKER_SANDBOXES_DOCKER_SIZE must be whole gigabytes, such as 50g", k.size)
-		}
-		k.StorageEnv = append(k.StorageEnv, "DOCKER_SANDBOXES_DOCKER_SIZE="+docker)
-	}
-	return nil
 }
 
 // envFile reads KEY=VALUE lines, skipping blanks and comments; a malformed line or a repeated
@@ -284,14 +157,10 @@ func (k *Kit) checkSeeds(reg registry.Registry) error {
 	if err != nil {
 		return fmt.Errorf("the agent's .env: %w", err)
 	}
-	// A local agent's workspace and boundary channels are its base kit's. A published agent's
-	// workspace is its own, empty until its first Slack setup; its boundary channels are this
-	// machine's settings, if any.
-	published := k.Reference != ""
-	file := filepath.Join(k.Base, "slack.env")
-	if published {
-		file = filepath.Join(k.Folder, "slack.env")
-	}
+	// The agent's workspace is its own, empty until its first Slack setup; its boundary channels
+	// are this machine's settings as they are now, so one set after the agent was created still
+	// applies to it.
+	file := filepath.Join(k.Folder, "slack.env")
 	workspace, err := envFile(file)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -299,16 +168,10 @@ func (k *Kit) checkSeeds(reg registry.Registry) error {
 	if err != nil {
 		return err
 	}
-	s := &SlackKit{Team: workspace["SLACK_WORKSPACE"],
-		Public: workspace["SLACK_BOUNDARY_PUBLIC"], Private: workspace["SLACK_BOUNDARY_PRIVATE"], File: file}
-	if published {
-		// The boundary channels are this machine's settings as they are now, so one set after the
-		// agent was created still applies to it.
-		s.Public, s.Private = reg.Boundary[0], reg.Boundary[1]
-	}
+	s := &SlackKit{Team: workspace["SLACK_WORKSPACE"], Public: reg.Boundary[0], Private: reg.Boundary[1], File: file}
 	manager, home := env["SLACK_MANAGER"], env["SLACK_HOME_CHANNEL"]
 	optional := func(value string, valid *regexp.Regexp) bool {
-		return value == "" && published || valid.MatchString(value)
+		return value == "" || valid.MatchString(value)
 	}
 	switch {
 	case !optional(s.Team, teamID):
@@ -358,15 +221,12 @@ func (k *Kit) checkSeeds(reg registry.Registry) error {
 	return nil
 }
 
-// declarations hashes the files the VM itself is created from (the environment, both kits'
-// descriptors, dockerfiles and .dockerignore files, and the disk sizes; for a published base,
-// troupe's record of the pinned kit), so a resumed recreate can refuse when they changed.
+// declarations hashes the records the VM itself is created from (the agent's, with its kit's
+// pinned reference and its sizes, and troupe's record of that kit), so a resumed recreate can
+// refuse when they changed.
 func (k *Kit) declarations() (string, error) {
 	sum := sha256.New()
-	for _, path := range []string{k.sbxenv, k.baseDescriptor, k.baseDockerfile, k.baseIgnore, k.descriptor, k.dockerfile, k.ignore, k.size} {
-		if path == "" {
-			continue
-		}
+	for _, path := range []string{filepath.Join(k.Folder, registry.AgentFile), filepath.Join(k.Base, registry.PublishedFile)} {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return "", err
@@ -383,8 +243,9 @@ func (k *Kit) ManifestSHA() string {
 	return hex.EncodeToString(sum[:])
 }
 
-// slackRequest is the Slack guest job's request.
-func (k *Kit) slackRequest(tokens map[string]string) []byte {
+// slackRequest is the Slack guest job's request. The job reads the tokens from the VM's
+// environment, where each holds its placeholder; none is in the request.
+func (k *Kit) slackRequest() []byte {
 	// Only the boundary channels that are set: an empty one would pass the check vacuously.
 	boundary := map[string]string{}
 	if k.Slack.Public != "" {
@@ -397,12 +258,11 @@ func (k *Kit) slackRequest(tokens map[string]string) []byte {
 		"home":     map[string]string{"scope_id": k.Slack.Team},
 		"scopes":   k.Slack.Scopes,
 		"boundary": boundary,
-		"tokens":   tokens,
 	})
 	return data
 }
 
-// recordWorkspace notes the Slack workspace a published agent's first Slack setup found, in its
+// recordWorkspace notes the Slack workspace the agent's first Slack setup found, in its
 // own slack.env, so every later setup, probe and continuity check holds the agent to it.
 func (k *Kit) recordWorkspace(team string) error {
 	if !teamID.MatchString(team) {

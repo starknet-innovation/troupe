@@ -1,0 +1,322 @@
+package msb
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// fakeMsb is a runner on a shell script standing in for msb.
+func fakeMsb(t *testing.T, body string) Runner {
+	t.Helper()
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "msb")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TROUPE_MSB_HOME", filepath.Join(dir, "home"))
+	return Runner{Binary: binary, Log: filepath.Join(dir, "native.log")}
+}
+
+func TestOutputRunsMsbWithItsHomeAndLogsEverything(t *testing.T) {
+	t.Setenv("MSB_HOME", "/someone/elses")
+	r := fakeMsb(t, `echo "$MSB_HOME|$*"; echo "chatter" >&2`)
+	t.Setenv("TROUPE_MSB_HOME", "/scratch/msb")
+	out, err := r.Output(context.Background(), Call{Args: Guest{Name: "ada", Workdir: "/w", User: "root", Command: []string{"true", "-i"}}.args(false)})
+	if err != nil || string(out) != "/scratch/msb|exec --workdir /w --user root ada -- true -i\n" {
+		t.Fatalf("out %q err %v", out, err)
+	}
+	log, _ := os.ReadFile(r.Log)
+	for _, want := range []string{`$ msb ["exec" "--workdir" "/w" "--user" "root" "ada" "--" "true" "-i"]`, "/scratch/msb|exec", "chatter"} {
+		if !strings.Contains(string(log), want) {
+			t.Errorf("log lacks %q:\n%s", want, log)
+		}
+	}
+	if info, _ := os.Stat(r.Log); info.Mode().Perm() != 0o600 {
+		t.Errorf("log mode %v", info.Mode().Perm())
+	}
+}
+
+// msb reads a secret's value from the variable of its name whenever it starts a VM: no msb call
+// sees the operator's environment, only what it needs of it, with its temporary files in memory.
+func TestAnMsbCallNeverSeesTheOperatorsEnvironment(t *testing.T) {
+	t.Setenv("GH_TOKEN", "the-operators-own")
+	t.Setenv("MSB_PATH", "/someone/elses/msb")
+	t.Setenv("TMPDIR", "/var/tmp")
+	t.Setenv("LC_ALL", "C.UTF-8")
+	r := fakeMsb(t, `[ "$1" = ls ] && echo '[{"name":"ada","created_at":"1","status":"Running"}]' || env`)
+	answers := map[string]func() ([]byte, error){
+		"a call": func() ([]byte, error) { return r.Output(context.Background(), Call{Args: []string{"stop"}}) },
+		"an exec": func() ([]byte, error) {
+			return r.Exec(context.Background(), Guest{Name: "ada", Command: []string{"x"}}, Call{})
+		},
+		"a keyed call": func() ([]byte, error) {
+			return r.Output(context.Background(), Call{Args: []string{"start"}, Keys: []string{"MODEL_API_KEY=k"}})
+		},
+	}
+	for title, run := range answers {
+		out, err := run()
+		if err != nil {
+			t.Fatalf("%s: %v", title, err)
+		}
+		lines := "\n" + string(out)
+		for _, want := range []string{"\nTMPDIR=/dev/shm\n", "\nLC_ALL=C.UTF-8\n", "\nHOME=", "\nPATH=", "\nMSB_HOME=" + Home() + "\n"} {
+			if !strings.Contains(lines, want) {
+				t.Errorf("%s lacks %q:\n%s", title, want, out)
+			}
+		}
+		if strings.Contains(lines, "GH_TOKEN") || strings.Contains(lines, "MSB_PATH") || strings.Contains(lines, "TMPDIR=/var/tmp") {
+			t.Errorf("%s sees the operator's environment:\n%s", title, out)
+		}
+		if strings.Contains(lines, "MODEL_API_KEY=k") != (title == "a keyed call") {
+			t.Errorf("%s and the keys:\n%s", title, out)
+		}
+	}
+}
+
+// msb exec boots a stopped VM: nothing is run in a VM msb does not list as running.
+func TestNothingRunsInAVMThatIsNotRunning(t *testing.T) {
+	for _, listed := range []string{`[{"name":"ada","created_at":"1","status":"Stopped"}]`, `[]`} {
+		r := fakeMsb(t, `[ "$1" = ls ] && echo '`+listed+`' || echo EXECUTED`)
+		if out, err := r.Exec(context.Background(), Guest{Name: "ada", Command: []string{"x"}}, Call{}); !errors.Is(err, ErrNotRunning) {
+			t.Fatalf("exec with %s: %q %v", listed, out, err)
+		}
+		if err := r.Attach(context.Background(), Guest{Name: "ada", Command: []string{"x"}}, nil, nil, nil); !errors.Is(err, ErrNotRunning) {
+			t.Fatalf("attach with %s: %v", listed, err)
+		}
+	}
+}
+
+func TestNonzeroExitIsAnError(t *testing.T) {
+	r := fakeMsb(t, `exit 3`)
+	if _, err := r.Output(context.Background(), Call{Args: []string{"exec", "x"}}); err == nil || errors.Is(err, ErrTimeout) {
+		t.Fatalf("err %v", err)
+	}
+}
+
+// A hung msb is asked to stop at the deadline and killed if it ignores that.
+func TestTimeoutStopsAHungCall(t *testing.T) {
+	r := fakeMsb(t, `trap '' TERM; sleep 30`)
+	start := time.Now()
+	_, err := r.Output(context.Background(), Call{Args: []string{"exec", "x"}, Timeout: 300 * time.Millisecond})
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("err %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 15*time.Second {
+		t.Fatalf("took %s", elapsed)
+	}
+}
+
+// A detached call runs in its own process group, out of reach of the terminal's Ctrl+C.
+func TestDetachedCallHasItsOwnProcessGroup(t *testing.T) {
+	r := fakeMsb(t, `ps -o pgid= -p $$`)
+	own := fmt.Sprint(syscall.Getpgrp())
+	out, err := r.Output(context.Background(), Call{Args: []string{"x"}})
+	if err != nil || strings.TrimSpace(string(out)) != own {
+		t.Fatalf("attached call: group %q (ours %s) %v", out, own, err)
+	}
+	r.Detached = true
+	out, err = r.Output(context.Background(), Call{Args: []string{"x"}})
+	if err != nil || strings.TrimSpace(string(out)) == own {
+		t.Fatalf("detached call shares our group %q: %v", out, err)
+	}
+}
+
+// A VM that prints without end is stopped at the limit instead of filling the host's memory.
+func TestEndlessOutputIsStoppedAtTheLimit(t *testing.T) {
+	r := fakeMsb(t, `exec yes`)
+	start := time.Now()
+	out, err := r.Output(context.Background(), Call{Args: []string{"exec"}, Private: true, Limit: 1 << 20, Timeout: time.Minute})
+	if !errors.Is(err, ErrTooLarge) || out != nil || time.Since(start) > 15*time.Second {
+		t.Fatalf("err %v, %d bytes kept, after %v", err, len(out), time.Since(start))
+	}
+}
+
+// Output from a VM reaches the log escaped, and the log stops growing at its cap.
+func TestLogIsEscapedAndCapped(t *testing.T) {
+	r := fakeMsb(t, `printf 'hello \033]0;owned\007 world\n' >&2`)
+	if _, err := r.Output(context.Background(), Call{Args: []string{"x"}}); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(r.Log)
+	if bytes.ContainsAny(data, "\x1b\x07") || !bytes.Contains(data, []byte(`\x1b]0;owned\x07`)) {
+		t.Fatalf("log %q", data)
+	}
+	// Every non-ASCII byte too: a raw 0x9b, U+009B in UTF-8, and text such as U+06DB whose
+	// continuation byte 0x9b is CSI to an 8-bit terminal.
+	file2, _ := os.CreateTemp(t.TempDir(), "log")
+	LogWriter(file2).Write([]byte("a\x9b[2Jb\xc2\x9bc\xdb\x9bd"))
+	file2.Close()
+	if raw, _ := os.ReadFile(file2.Name()); string(raw) != `a\x9b[2Jb\xc2\x9bc\xdb\x9bd` {
+		t.Fatalf("log %q", raw)
+	}
+	file, _ := os.OpenFile(r.Log, os.O_WRONLY|os.O_APPEND, 0o600)
+	file.Truncate(MaxLog - 10)
+	LogWriter(file).Write(bytes.Repeat([]byte("x"), 1000))
+	file.Close()
+	if info, _ := os.Stat(r.Log); info.Size() > MaxLog {
+		t.Fatalf("log grew to %d", info.Size())
+	}
+	// One call's flood stops at its own budget, leaving room for the calls after it.
+	flood, _ := os.CreateTemp(t.TempDir(), "log")
+	LogWriter(flood).Write(bytes.Repeat([]byte("y"), 3*MaxCallLog))
+	LogWriter(flood).Write([]byte("next call"))
+	flood.Close()
+	if data, _ = os.ReadFile(flood.Name()); len(data) != MaxCallLog+len("next call") {
+		t.Fatalf("flood wrote %d bytes", len(data))
+	}
+}
+
+func TestInventoryReadsSizesSecretsAndIdentity(t *testing.T) {
+	r := fakeMsb(t, `case "$1" in
+ls) echo '[{"name":"ada","status":"Running","created_at":"2026-01-02T03:04:05Z","image":"i"},{"name":"bob","status":"Crashed","created_at":"2026-01-03T03:04:05Z"}]';;
+inspect) [ "$2" = ada ] && echo '{"config":{"resources":{"cpus":8,"memory_mib":12288},"network":{"secrets":{"secrets":[{"env_var":"PROVIDER_API_KEY","allowed_hosts":[{"exact":"api.example.com"},{"exact":"example.com"}],"placeholder":"$MSB_PROVIDER_API_KEY"}]}}}}' || echo '{"config":{"resources":{"cpus":2,"memory_mib":2048}}}';;
+esac`)
+	got, err := r.Inventory(context.Background())
+	want := map[string]Record{
+		"ada": {Name: "ada", ID: "2026-01-02T03:04:05Z", Status: "running", Inspected: true, CPUs: 8, MemoryMiB: 12288,
+			Secrets: []Secret{{Env: "PROVIDER_API_KEY", Hosts: []string{"api.example.com", "example.com"}}}},
+		"bob": {Name: "bob", ID: "2026-01-03T03:04:05Z", Status: "stopped", Inspected: true, CPUs: 2, MemoryMiB: 2048},
+	}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v err %v", got, err)
+	}
+}
+
+// One VM msb cannot inspect is listed without sizes; the others are read as ever.
+func TestInventoryKeepsTheOthersWhenOneInspectFails(t *testing.T) {
+	for name, broken := range map[string]string{"failing": `exit 1`, "not JSON": `echo oops`, "no sizes": `echo '{}'`} {
+		r := fakeMsb(t, `case "$1" in
+ls) echo '[{"name":"ada","status":"Running","created_at":"1"},{"name":"bob","status":"Running","created_at":"2"}]';;
+inspect) if [ "$2" = ada ]; then `+broken+`; else echo '{"config":{"resources":{"cpus":2,"memory_mib":2048}}}'; fi;;
+esac`)
+		got, err := r.Inventory(context.Background())
+		want := map[string]Record{
+			"ada": {Name: "ada", ID: "1", Status: "running"},
+			"bob": {Name: "bob", ID: "2", Status: "running", Inspected: true, CPUs: 2, MemoryMiB: 2048},
+		}
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: got %+v err %v", name, got, err)
+		}
+	}
+}
+
+func TestInventoryRefusesAListingItCannotRead(t *testing.T) {
+	for name, body := range map[string]string{
+		"not an array": `echo '{"sandboxes":[]}'`,
+		"null":         `echo null`,
+		"ls failing":   `exit 1`,
+		"no identity":  `[ "$1" = ls ] && echo '[{"name":"ada","status":"Running"}]' || echo '{}'`,
+		"a name twice": `[ "$1" = ls ] && echo '[{"name":"a","status":"Running","created_at":"1"},{"name":"a","status":"Running","created_at":"2"}]' || echo '{}'`,
+	} {
+		if _, err := fakeMsb(t, body).Inventory(context.Background()); err == nil {
+			t.Errorf("%s: read as an inventory", name)
+		}
+	}
+	// No VM at all is an empty inventory, not an unreadable one.
+	if got, err := fakeMsb(t, `echo '[]'`).Inventory(context.Background()); err != nil || len(got) != 0 {
+		t.Errorf("empty: %v %v", got, err)
+	}
+}
+
+// TestMain lets this test binary stand in for a VM process: started as "msb machine --name
+// NAME" with the helper variable set, it only waits to be killed.
+func TestMain(m *testing.M) {
+	if os.Getenv("TROUPE_TEST_VM_PROCESS") == "1" {
+		time.Sleep(time.Minute)
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func TestGoneSeesAVMProcessByItsName(t *testing.T) {
+	name := fmt.Sprintf("gone-test-%d", os.Getpid())
+	if !Gone(name) {
+		t.Fatal("a VM process was found for a name nothing uses")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm := &exec.Cmd{Path: self, Args: []string{"msb", "machine", "--name", name, "--vcpus", "1"},
+		Env: append(os.Environ(), "TROUPE_TEST_VM_PROCESS=1")}
+	if err := vm.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { vm.Process.Kill(); vm.Wait() }()
+	if Gone(name) {
+		t.Fatal("a running VM process was not seen")
+	}
+	// Another VM's process, or another program's, is not this agent's.
+	if !Gone(name+"-other") || !Gone("machine") {
+		t.Fatal("a VM process of another name counted")
+	}
+	vm.Process.Kill()
+	vm.Wait()
+	if !Gone(name) {
+		t.Fatal("a VM process that ended still counts")
+	}
+}
+
+func TestKeyedCallKeepsKeysOffDiskAndOutOfTheLogAndOtherCalls(t *testing.T) {
+	t.Setenv("TMPDIR", "/var/tmp")
+	r := fakeMsb(t, `echo "${PROVIDER_API_KEY:+set}|$TMPDIR"`)
+	out, err := r.Output(context.Background(), Call{Args: []string{"start", "ada"}, Keys: []string{"PROVIDER_API_KEY=k-secret"}})
+	if err != nil || string(out) != "set|/dev/shm\n" {
+		t.Fatalf("keyed call: %q %v", out, err)
+	}
+	if log, _ := os.ReadFile(r.Log); strings.Contains(string(log), "k-secret") {
+		t.Fatalf("the key is in the log:\n%s", log)
+	}
+	if plain, _ := r.Output(context.Background(), Call{Args: []string{"ls"}}); string(plain) != "|/dev/shm\n" {
+		t.Fatalf("a call without keys: %q", plain)
+	}
+}
+
+func TestProgramFallsBackToTheUsersOwnBuild(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", t.TempDir())
+	if Installed() {
+		t.Fatal("msb found where there is none")
+	}
+	own := filepath.Join(home, ".local", "bin", "msb")
+	os.MkdirAll(filepath.Dir(own), 0o700)
+	if err := os.WriteFile(own, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A unit's PATH has no ~/.local/bin: the user's own build is still found.
+	if !Installed() || (Runner{}).Program() != own || (Runner{Binary: "/x"}).Program() != "/x" {
+		t.Fatalf("program %s", (Runner{}).Program())
+	}
+}
+
+func TestHomeIsAPrivateFolderOfTroupesOwn(t *testing.T) {
+	r := fakeMsb(t, `echo "$MSB_HOME"`)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("TROUPE_MSB_HOME", "")
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "shared-data"))
+	if got := Home(); got != filepath.Join(home, ".troupe", "msb") {
+		t.Fatalf("home %s", got)
+	}
+	// A call makes the folder msb's state goes in, private, whatever the umask.
+	old := syscall.Umask(0o002)
+	defer syscall.Umask(old)
+	if _, err := r.Output(context.Background(), Call{Args: []string{"ls"}}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(home, ".troupe"))
+	if err != nil || info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("folder %v %v", info, err)
+	}
+}

@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -21,11 +20,9 @@ case "$1" in
     case "$FAKE_DOCTOR" in
       slow) sleep 1 ;;
       fail) echo "This machine kvm: FAILED. /dev/kvm is not usable."; exit 1 ;;
-      warn) echo "This machine sbx: ACTION. sbx was not found." ;;
-      signedout) echo "This machine sign-in: ACTION. sbx is not signed in to Docker: run sbx login" ;;
+      warn) echo "This machine msb: ACTION. microsandbox (msb) was not found." ;;
       *) echo "This machine kvm: ok." ;;
     esac ;;
-  guard) [ "$FAKE_PROBE" = fail ] && { echo "sandboxd does not answer"; exit 1; }; exit 0 ;;
   units) [ "$FAKE_RENDER" = fail ] && { echo "troupe: render failed" >&2; exit 1; }; printf '%s %s\n' "$UNIT_TEXT" "$3" ;;
 esac
 `
@@ -51,38 +48,13 @@ func newInstaller(t *testing.T) *installer {
 	i.write(filepath.Join(i.bin, "sudo"), "#!/bin/sh\necho \"sudo $*\" >> \""+i.bin+"/calls\"\n"+
 		"[ \"$1\" = -n ] && { [ -n \"$FAKE_NOPASSWD\" ]; exit; }\n"+
 		"[ \"$1\" = -v ] && { [ \"$FAKE_VERIFY\" != fail ]; exit; }\nexec \"$@\"\n", 0o755)
-	// systemctl: enable --now makes the unit enabled and active (unless fail-enable exists);
-	// show prints the unit's MainPID from the mainpid file.
-	i.write(filepath.Join(i.bin, "systemctl"), `#!/bin/sh
-d=$(dirname "$0")
-case "$1" in
-  is-active) [ -f "$d/active" ]; exit $? ;;
-  show)
-    case "$*" in
-      *UnitFileState*)
-        if [ -f "$d/unitfilestate" ]; then cat "$d/unitfilestate"; elif [ -f "$d/active" ]; then echo enabled; else echo disabled; fi ;;
-      *) cat "$d/mainpid" 2>/dev/null ;;
-    esac
-    exit 0 ;;
-esac
-echo "systemctl $*" >> "$d/calls"
-[ "$1" = enable ] && { [ -f "$d/fail-enable" ] && exit 1; touch "$d/active"; rm -f "$d/unitfilestate"; }
-exit 0
-`, 0o755)
-	// sbx: policy init sets the policy, or answers as sbx does when FAKE_POLICY says the machine
-	// has one already, or fails. Its calls go to sbx-calls.
-	i.write(filepath.Join(i.bin, "sbx"), `#!/bin/sh
-echo "sbx $*" >> "$(dirname "$0")/sbx-calls"
-case "$FAKE_POLICY" in
-  set) echo "error: global network policy is already initialized; reset it first to change it"; exit 1 ;;
-  fail) echo "error: something else"; exit 1 ;;
-esac
-echo "Initialized global network policy $3"
-`, 0o755)
+	i.write(filepath.Join(i.bin, "systemctl"), "#!/bin/sh\necho \"systemctl $*\" >> \"$(dirname \"$0\")/calls\"\n", 0o755)
+	// msb is on the PATH unless a test removes it.
+	i.write(filepath.Join(i.bin, "msb"), "#!/bin/sh\n", 0o755)
 	i.write(filepath.Join(i.bin, "id"), "#!/bin/sh\necho \"${FAKE_UID:-1000}\"\n", 0o755)
 	i.write(filepath.Join(i.bin, "uname"), "#!/bin/sh\n[ \"$1\" = -m ] && { echo \"${FAKE_ARCH:-x86_64}\"; exit 0; }\necho Linux\n", 0o755)
 	i.env = []string{"HOME=" + i.home, "PATH=" + i.bin + ":/usr/bin:/bin", "TROUPE_UNIT_DIR=" + i.units,
-		"TROUPE_BINARY=" + i.binary, "UNIT_TEXT=v1", "TROUPE_SBX=" + filepath.Join(i.bin, "sbx"), "TROUPE_SANDBOXD_DIR=" + filepath.Join(dir, "sandboxd")}
+		"TROUPE_BINARY=" + i.binary, "UNIT_TEXT=v1"}
 	return i
 }
 
@@ -113,24 +85,42 @@ func (i *installer) installed() string {
 	return string(data)
 }
 
-func TestInstallPutsTroupeInPlaceAndItsUnits(t *testing.T) {
+func TestInstallPutsTroupeInPlaceAndItsUnit(t *testing.T) {
 	i := newInstaller(t)
 	code, out := i.run()
 	if code != 0 || i.installed() != fakeTroupe || !strings.Contains(out, "Next: troupe create TYPE --name NAME") {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
-	for _, unit := range []string{"sbx-daemon.service", "hermes-gateway@.service"} {
-		if data, _ := os.ReadFile(filepath.Join(i.units, unit)); string(data) != "v1 "+unit+"\n" {
-			t.Fatalf("%s: %q", unit, data)
-		}
+	// The one unit troupe ships, and nothing started or enabled: an agent's instance starts with it.
+	entries, _ := os.ReadDir(i.units)
+	if data, _ := os.ReadFile(filepath.Join(i.units, "hermes-vm@.service")); len(entries) != 1 || string(data) != "v1 hermes-vm@.service\n" {
+		t.Fatalf("units %v: %q", entries, data)
 	}
-	if !strings.Contains(i.calls(), "systemctl daemon-reload") || !strings.Contains(i.calls(), "systemctl enable --now sbx-daemon.service") {
+	if !strings.Contains(i.calls(), "systemctl daemon-reload") || strings.Contains(i.calls(), "enable") || strings.Contains(i.calls(), "start") {
 		t.Fatalf("calls:\n%s", i.calls())
 	}
-	// Run again with the same units: nothing to install, so no sudo.
+	if strings.Contains(out, "msb was not found") {
+		t.Fatalf("msb is on the PATH:\n%s", out)
+	}
+	// Run again with the same unit: nothing to install, so no sudo.
 	os.Remove(filepath.Join(i.bin, "calls"))
 	if code, out := i.run(); code != 0 || i.calls() != "" {
 		t.Fatalf("exit %d, calls %q:\n%s", code, i.calls(), out)
+	}
+	// The unit of earlier versions goes, with its instances' links; a unit of another project's stays.
+	retired, link := filepath.Join(i.units, "hermes-gateway@.service"), filepath.Join(i.units, "multi-user.target.wants/hermes-gateway@jane.service")
+	other := filepath.Join(i.units, "sbx-daemon.service")
+	os.MkdirAll(filepath.Dir(link), 0o755)
+	i.write(retired, "old", 0o644)
+	i.write(other, "not troupe's", 0o644)
+	os.Symlink(retired, link)
+	if code, out := i.run(); code != 0 || !strings.Contains(out, "removing the retired unit hermes-gateway@.service") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	for path, stays := range map[string]bool{retired: false, link: false, other: true, filepath.Join(i.units, "hermes-vm@.service"): true} {
+		if _, err := os.Lstat(path); (err == nil) != stays {
+			t.Fatalf("%s: %v", path, err)
+		}
 	}
 	// A changed unit is installed again, through sudo.
 	if code, out := i.run("UNIT_TEXT=v2"); code != 0 || !strings.Contains(i.calls(), "sudo install") {
@@ -153,44 +143,20 @@ func TestPasswordlessSudoIsNeverVerified(t *testing.T) {
 	}
 }
 
-// Signed out, sandboxd answers the unit's probe with a 401, so the daemon could only fail: the
-// installer keeps troupe, asks for sbx login, and writes no unit and asks no sudo until then.
-func TestSignedOutWaitsForSbxLogin(t *testing.T) {
+// Without msb troupe is installed all the same, with its unit, and the user is told: create
+// refuses until msb is there.
+func TestWithoutMsbTheUserIsTold(t *testing.T) {
 	i := newInstaller(t)
-	code, out := i.run("FAKE_DOCTOR=signedout")
-	if code != 0 || i.installed() != fakeTroupe || !strings.Contains(out, "sign sbx in to Docker (sbx login)") ||
-		!strings.Contains(out, "sign-in: ACTION") {
+	os.Remove(filepath.Join(i.bin, "msb"))
+	code, out := i.run("FAKE_DOCTOR=warn")
+	if code != 0 || i.installed() != fakeTroupe || !strings.Contains(out, "microsandbox (msb) was not found: install it") ||
+		!strings.Contains(out, "msb: ACTION") {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
-	if i.calls() != "" {
-		t.Fatalf("calls before sbx login:\n%s", i.calls())
-	}
-	if entries, _ := os.ReadDir(i.units); len(entries) != 0 {
-		t.Fatalf("units written: %v", entries)
-	}
-	// Signed in, the same run installs the units.
-	if code, out := i.run(); code != 0 || !strings.Contains(i.calls(), "systemctl enable --now sbx-daemon.service") {
-		t.Fatalf("exit %d, calls %q:\n%s", code, i.calls(), out)
-	}
-}
-
-// A new machine's sandboxes need a global network policy: the installer sets balanced after the
-// probe, never replaces one already set, and stops when sbx refuses otherwise.
-func TestInstallSetsTheNetworkPolicyOnce(t *testing.T) {
-	i := newInstaller(t)
-	sbxCalls := func() string { data, _ := os.ReadFile(filepath.Join(i.bin, "sbx-calls")); return string(data) }
-	if code, out := i.run(); code != 0 || !strings.Contains(out, "network policy to balanced") || sbxCalls() != "sbx policy init balanced\n" {
-		t.Fatalf("exit %d, sbx %q:\n%s", code, sbxCalls(), out)
-	}
-	if code, out := i.run("FAKE_POLICY=set"); code != 0 || strings.Contains(out, "network policy to balanced") {
-		t.Fatalf("policy already set: exit %d:\n%s", code, out)
-	}
-	if code, out := i.run("FAKE_POLICY=fail"); code == 0 || !strings.Contains(out, "could not set the sandbox network policy") {
-		t.Fatalf("policy refused: exit %d:\n%s", code, out)
-	}
-	os.Remove(filepath.Join(i.bin, "sbx-calls"))
-	if code, out := i.run("FAKE_PROBE=fail"); code == 0 || sbxCalls() != "" {
-		t.Fatalf("probe failed: exit %d, sbx %q:\n%s", code, sbxCalls(), out)
+	// msb in the user's own ~/.local/bin counts, as troupe finds it there.
+	i.write(filepath.Join(i.home, ".local/bin/msb"), "#!/bin/sh\n", 0o755)
+	if code, out := i.run(); code != 0 || strings.Contains(out, "was not found: install it") {
+		t.Fatalf("exit %d:\n%s", code, out)
 	}
 }
 
@@ -215,7 +181,7 @@ func TestReplacingATroupeSaysWhatItReplaced(t *testing.T) {
 
 func TestInstallShowsWhatIsLeftToDo(t *testing.T) {
 	i := newInstaller(t)
-	if code, out := i.run("FAKE_DOCTOR=warn"); code != 0 || !strings.Contains(out, "sbx: ACTION. sbx was not found.") {
+	if code, out := i.run("FAKE_DOCTOR=warn"); code != 0 || !strings.Contains(out, "msb: ACTION. microsandbox (msb) was not found.") {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
 }
@@ -261,7 +227,7 @@ func TestInstallChecksTheReleaseChecksum(t *testing.T) {
 }
 
 // An install that fails after troupe was replaced puts the old one back, and the next run tries
-// the step again rather than trusting files alone.
+// the step again.
 func TestAFailedStepPutsTheOldTroupeBackAndIsRetried(t *testing.T) {
 	i := newInstaller(t)
 	os.MkdirAll(filepath.Join(i.home, ".local/bin"), 0o755)
@@ -269,14 +235,8 @@ func TestAFailedStepPutsTheOldTroupeBackAndIsRetried(t *testing.T) {
 	if code, out := i.run("FAKE_RENDER=fail"); code == 0 || i.installed() != "the old troupe\n" {
 		t.Fatalf("render failed: exit %d, installed %q:\n%s", code, i.installed(), out)
 	}
-	i.write(filepath.Join(i.bin, "fail-enable"), "", 0o644)
-	if code, out := i.run(); code == 0 || i.installed() != "the old troupe\n" || !strings.Contains(out, "sbx-daemon.service did not start") {
-		t.Fatalf("enable failed: exit %d, installed %q:\n%s", code, i.installed(), out)
-	}
-	// The units are written now, but the daemon is not running: the next run enables it again.
-	os.Remove(filepath.Join(i.bin, "fail-enable"))
-	os.Remove(filepath.Join(i.bin, "calls"))
-	if code, out := i.run(); code != 0 || i.installed() != fakeTroupe || !strings.Contains(i.calls(), "systemctl enable --now sbx-daemon.service") {
+	// The next run, with a troupe that renders, installs it.
+	if code, out := i.run(); code != 0 || i.installed() != fakeTroupe || !strings.Contains(i.calls(), "sudo install") {
 		t.Fatalf("retry: exit %d, calls %q:\n%s", code, i.calls(), out)
 	}
 }
@@ -284,24 +244,6 @@ func TestAFailedStepPutsTheOldTroupeBackAndIsRetried(t *testing.T) {
 func TestInstallRefusesRoot(t *testing.T) {
 	i := newInstaller(t)
 	if code, out := i.run("FAKE_UID=0"); code == 0 || i.installed() != "" || !strings.Contains(out, "not root") {
-		t.Fatalf("exit %d:\n%s", code, out)
-	}
-}
-
-// A sandbox daemon running outside sbx-daemon.service is never met by the unit's: the install
-// stops before sudo and puts the old troupe back.
-func TestInstallRefusesAnUnmanagedSandboxDaemon(t *testing.T) {
-	i := newInstaller(t)
-	sandboxd := filepath.Join(filepath.Dir(i.home), "sandboxd")
-	os.MkdirAll(sandboxd, 0o700)
-	i.write(filepath.Join(sandboxd, "sandboxd.pid"), strconv.Itoa(os.Getpid())+"\n", 0o600)
-	code, out := i.run()
-	if code == 0 || i.installed() != "" || !strings.Contains(out, "runs outside sbx-daemon.service") || i.calls() != "" {
-		t.Fatalf("exit %d, calls %q:\n%s", code, i.calls(), out)
-	}
-	// The same daemon run by the unit is the unit's own.
-	i.write(filepath.Join(i.bin, "mainpid"), strconv.Itoa(os.Getpid())+"\n", 0o644)
-	if code, out := i.run(); code != 0 {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
 }
@@ -326,33 +268,5 @@ func TestAnInterruptedInstallPutsTheOldTroupeBack(t *testing.T) {
 	cmd.Wait()
 	if code := cmd.ProcessState.ExitCode(); code == 0 || i.installed() != "the old troupe\n" {
 		t.Fatalf("exit %d, installed %q", code, i.installed())
-	}
-}
-
-// Without sbx the daemon's unit could only fail and restart forever: troupe is installed, the
-// units wait, and the user is told what to install.
-func TestWithoutSbxTheUnitsWait(t *testing.T) {
-	i := newInstaller(t)
-	code, out := i.run("TROUPE_SBX=/nonexistent/sbx", "FAKE_DOCTOR=warn")
-	if code != 0 || i.installed() != fakeTroupe || i.calls() != "" || !strings.Contains(out, "install docker-sbx, then run the installer again") ||
-		!strings.Contains(out, "sbx: ACTION") {
-		t.Fatalf("exit %d, calls %q:\n%s", code, i.calls(), out)
-	}
-	if entries, _ := os.ReadDir(i.units); len(entries) != 0 {
-		t.Fatalf("units written: %v", entries)
-	}
-}
-
-// A daemon unit that runs but is not enabled at boot (enabled only for this boot, say) is
-// enabled again: the doctor and the installer agree on "enabled".
-func TestAUnitNotEnabledAtBootIsEnabledAgain(t *testing.T) {
-	i := newInstaller(t)
-	if code, out := i.run(); code != 0 {
-		t.Fatalf("exit %d:\n%s", code, out)
-	}
-	i.write(filepath.Join(i.bin, "unitfilestate"), "enabled-runtime\n", 0o644)
-	os.Remove(filepath.Join(i.bin, "calls"))
-	if code, out := i.run(); code != 0 || !strings.Contains(i.calls(), "systemctl enable --now sbx-daemon.service") {
-		t.Fatalf("exit %d, calls %q:\n%s", code, i.calls(), out)
 	}
 }

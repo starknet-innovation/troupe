@@ -5,16 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 	"time"
 
+	"github.com/starknet-innovation/troupe/internal/msb"
 	"github.com/starknet-innovation/troupe/internal/progress"
-	"github.com/starknet-innovation/troupe/internal/sbx"
 )
 
-// Start enables the agent's gateway unit, whose attached sbx exec boots the VM, and waits
-// until the gateway runs (and, for Slack kits, Slack is connected). Boot starts it again.
+// Start enables and starts the agent's host unit, which boots the VM, and waits until the
+// gateway, a service of the VM's own systemd, runs (and, for Slack kits, Slack is connected).
+// Boot starts it again.
 func (a *Agent) Start(ctx context.Context) error {
 	s, err := a.begin(ctx)
 	if err != nil {
@@ -25,19 +25,24 @@ func (a *Agent) Start(ctx context.Context) error {
 	if err != nil {
 		return Failure{"preflight", "inventory_unreadable"}
 	}
-	// A unit for a sandbox that does not exist would restart forever.
+	// A unit for a VM that does not exist would restart forever.
 	if _, exists := records[a.Name]; !exists {
-		return Failure{"preflight", "sandbox_missing; create the agent's sandbox first"}
+		return Failure{"preflight", "vm_missing; create the agent first"}
 	}
-	if err := a.systemctl("enable", "--now", a.Unit()); err != nil {
-		return Failure{"start", "gateway_start_failed"}
+	if a.moving() {
+		return Failure{"preflight", "move_open; the agent's state is in its backup: finish the upgrade or rebuild first (run it again)"}
 	}
-	// A microsandbox agent's unit runs the VM, whose own systemd starts the enabled gateway;
-	// enabling it again covers a VM whose first start never finished.
-	if a.Runner.Micro() {
-		if err := a.microGatewayStart(ctx); err != nil {
-			return Failure{"start", "gateway_start_failed"}
-		}
+	// A VM left running outside the unit is handed to it, as a creation does.
+	if err := a.adopt(ctx, "start"); err != nil {
+		return err
+	}
+	if err := a.systemctl("enable", a.Unit()); err != nil {
+		return Failure{"start", "vm_unit_enable_failed"}
+	}
+	// The VM's own systemd starts the enabled gateway; enabling it again covers a VM whose
+	// first start never finished.
+	if err := a.gatewayStart(ctx); err != nil {
+		return a.orInterrupted(ctx, Failure{"start", "gateway_start_failed"})
 	}
 	waiting := "Waiting for the gateway"
 	if a.Slack {
@@ -51,14 +56,15 @@ func (a *Agent) Start(ctx context.Context) error {
 	return nil
 }
 
-// waitReady polls until the unit is active and the guest reports the gateway ready.
+// waitReady polls until the gateway's service is active in the VM and the guest reports the
+// gateway ready.
 func (a *Agent) waitReady(ctx context.Context) error {
 	args := []string{}
 	if a.Slack {
 		args = []string{"--platform", "slack"}
 	}
 	for try := 0; try < a.Timing.ReadyTries; try++ {
-		if a.active() {
+		if g, err := a.gateway(ctx); err == nil && g.Active {
 			result, err := a.call(ctx, 120*time.Second, "ready", args...)
 			if errors.Is(err, ErrInterrupted) {
 				return err
@@ -74,8 +80,9 @@ func (a *Agent) waitReady(ctx context.Context) error {
 	return Failure{"start", "gateway_not_ready"}
 }
 
-// Stop lets the current work finish, stops and disables the gateway unit (its ExecStop stops
-// Hermes cleanly), then stops the VM and waits until it is gone, freeing its memory at once.
+// Stop lets the current work finish, then stops and disables the host unit, whose stop stops
+// the gateway through the VM's systemd and shuts the VM down, and waits until the VM is gone,
+// freeing its memory at once.
 // A failed drain leaves the agent running untouched.
 func (a *Agent) Stop(ctx context.Context, capMinutes int) (err error) {
 	s, err := a.begin(ctx)
@@ -83,9 +90,9 @@ func (a *Agent) Stop(ctx context.Context, capMinutes int) (err error) {
 		return err
 	}
 	defer s.close()
-	if a.mainPID() == "0" && a.vmStopped(ctx) {
+	if !UnitUp(a.Name) && a.vmStopped(ctx) {
 		if err := a.systemctl("disable", a.Unit()); err != nil {
-			return Failure{"stop", "gateway_disable_failed"}
+			return Failure{"stop", "vm_unit_disable_failed"}
 		}
 		a.Printer.Print("stop", progress.OK, "Already stopped; boot will not start it")
 		return nil
@@ -111,16 +118,14 @@ func (a *Agent) Stop(ctx context.Context, capMinutes int) (err error) {
 	if ctx.Err() != nil {
 		return ErrInterrupted
 	}
-	// Stopping runs ExecStop, which stops Hermes cleanly and clears the drain marker.
+	// Stopping runs the unit's stop, which stops Hermes cleanly and clears the drain marker.
 	if err := a.systemctl("disable", "--now", a.Unit()); err != nil {
-		return Failure{"stop", "gateway_stop_failed"}
+		return Failure{"stop", "vm_unit_stop_failed"}
 	}
 	draining = false
-	if err := a.probe(ctx); err != nil {
-		return Failure{"stop", "sandboxd_unhealthy"}
-	}
-	// An already stopped VM may make sbx stop fail; the wait below is the proof.
-	a.Runner.Output(ctx, sbx.Call{Args: []string{"stop", a.Name}, Timeout: 120 * time.Second})
+	// A VM that ran outside its unit is still up; an already stopped one makes this fail, and
+	// the wait below is the proof.
+	a.Runner.Output(ctx, msb.Call{Args: stopArgs(a.Name), Timeout: 3 * time.Minute})
 	deadline := time.Now().Add(a.Timing.StopWait)
 	for !a.vmStopped(ctx) {
 		if time.Now().After(deadline) {
@@ -134,8 +139,8 @@ func (a *Agent) Stop(ctx context.Context, capMinutes int) (err error) {
 	return nil
 }
 
-// quietCancel clears a drain this stop engaged, printing only if that fails. It runs detached
-// from the terminal, so a second Ctrl+C cannot cut it short.
+// quietCancel clears a drain this command engaged, printing only if that fails; a VM that is not
+// running has none. It runs detached from the terminal, so a second Ctrl+C cannot cut it short.
 func (a *Agent) quietCancel() {
 	quiet := *a
 	quiet.Runner.Detached = true
@@ -149,28 +154,6 @@ func (a *Agent) quietCancel() {
 type discard struct{}
 
 func (discard) Write(p []byte) (int, error) { return len(p), nil }
-
-// GatewayStop is the gateway unit's ExecStop: stopping the host-side sbx exec client does not
-// signal the guest, so this stops the HERMES_HOME-scoped gateway explicitly and waits for its
-// bounded clean exit. It takes no lock and no sudo: systemd runs it as the host user.
-func (a *Agent) GatewayStop(ctx context.Context) error {
-	if err := a.probe(ctx); err != nil {
-		return Failure{"gateway_stop", "sandboxd_unhealthy"}
-	}
-	result, err := a.call(ctx, 80*time.Second, "stop-gateway")
-	if errors.Is(err, ErrInterrupted) {
-		return err
-	}
-	if err != nil || result == nil || result["status"] != "passed" {
-		return Failure{"gateway_stop", "guest_stop_failed"}
-	}
-	if result["state"] == "already_stopped" {
-		a.Printer.Print("gateway stop", progress.OK, "The guest gateway was already stopped")
-	} else {
-		a.Printer.Print("gateway stop", progress.OK, "The guest gateway stopped cleanly")
-	}
-	return nil
-}
 
 // SelfTest sends a new agent one model turn through its own Hermes and provider (the selftest
 // guest job, judged on transport only) and shows the reply. A failure names the likely cause;
@@ -227,27 +210,17 @@ func Printable(text string) string {
 
 // Chat opens Hermes's own chat in the running agent's VM, attached to the operator's terminal.
 // Unlike every other exec, its bytes reach the terminal raw: it is the operator's own session
-// with the agent. A stopped agent is refused, because sbx exec would boot its VM behind troupe.
+// with the agent. A stopped agent is refused, because msb exec would boot its VM behind troupe.
 func (a *Agent) Chat(ctx context.Context, stdin, stdout, stderr *os.File) error {
-	if err := a.probe(ctx); err != nil {
-		return Failure{"chat", "sandboxd_unhealthy"}
-	}
 	records, err := a.Runner.Inventory(ctx)
 	if err != nil {
 		return Failure{"chat", "inventory_unreadable"}
 	}
-	if records[a.Name].Status != "running" || !unitUp(a.Name) {
+	if records[a.Name].Status != "running" || !UnitUp(a.Name) {
 		return Failure{"chat", "not_running; start it first: troupe start " + a.Name}
 	}
-	// No context: the operator's Ctrl+C belongs to the chat (the terminal is raw), and troupe
-	// waits for the chat to end however it ends.
-	cmd := exec.Command(a.Runner.Program(), "exec", "-it", "-w", "/home/agent/workspace", a.Name, "/home/agent/.local/bin/hermes", "--tui")
-	if a.Runner.Micro() {
-		cmd = exec.Command(a.Runner.Program(), sbx.MicroExec(a.Name, "/home/agent/workspace", "", true, "/home/agent/.local/bin/hermes", "--tui")...)
-		cmd.Env = sbx.MicroEnv()
-	}
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
-	if err := cmd.Run(); err != nil {
+	g := msb.Guest{Name: a.Name, Workdir: "/home/agent/workspace", Command: []string{"/home/agent/.local/bin/hermes", "--tui"}}
+	if err := a.Runner.Attach(ctx, g, stdin, stdout, stderr); err != nil {
 		return Failure{"chat", "chat_ended_with_an_error"}
 	}
 	return nil

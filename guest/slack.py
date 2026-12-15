@@ -3,15 +3,18 @@
 The agent's Slack channel, for kits whose base kit has slack.env. Reads request.json:
 
     {"home": {"scope_id": TEAM}, "scopes": [...],
-     "boundary": {"public": CHANNEL, "private": CHANNEL},
-     "tokens": {"SLACK_BOT_TOKEN": PLACEHOLDER, "SLACK_APP_TOKEN": PLACEHOLDER}}
+     "boundary": {"public": CHANNEL, "private": CHANNEL}}
+
+The tokens are never in the request or in a file: SLACK_BOT_TOKEN and SLACK_APP_TOKEN are in
+the VM's environment, where each holds a placeholder the VM runtime swaps for the key on
+Slack's hosts only. The gateway reads them from its environment the same way.
 
 The agent's manager, allowlist and home are live state in its .env, which the manager changes
 by telling the agent; each job checks their shape, never their values (check_live_slack).
 
 setup, before the gateway's first start: Slack must be the only channel the config enables;
-writes the token placeholders sandboxd resolves into .env, keeping its manager, allowlist and
-home; proves the bot token holds exactly the app manifest's scopes, that calls it lacks are
+writes Slack's fixed settings into .env, keeping its manager, allowlist and home and removing
+any token line; proves the bot token holds exactly the app manifest's scopes, that calls it lacks are
 refused and that it cannot read, react, post or upload in channels it is not in; then
 authenticates both tokens. move, for a VM an agent was moved into with its Slack app and
 tokens unchanged: the same .env and workspace checks and both tokens' authentication, without
@@ -90,13 +93,13 @@ def check_live_slack(boundary, root=HOME):
     return allowed
 
 
-def slack_env(text, tokens):
-    """The .env with Slack's fixed settings and the token placeholders, keeping the manager,
-    the allowlist, the home and every other setting."""
+def slack_env(text):
+    """The .env with Slack's fixed settings and no token, keeping the manager, the allowlist,
+    the home and every other setting."""
     keep = ('SLACK_MANAGER', 'SLACK_HOME_CHANNEL', 'SLACK_ALLOWED_USERS')
     lines = [line for line in text.splitlines()
              if not line.split('=', 1)[0].strip().startswith('SLACK_') or line.split('=', 1)[0].strip() in keep]
-    lines += ['SLACK_ALLOW_BOTS=none'] + [f'{name}={value}' for name, value in sorted(tokens.items())]
+    lines += ['SLACK_ALLOW_BOTS=none']
     return '\n'.join(lines).strip() + '\n'
 
 
@@ -213,12 +216,20 @@ def check_scopes(client, auth, expected, boundary):
     raise Failure('slack_boundary_check_incomplete')
 
 
+def tokens(environ=None):
+    """The bot and app tokens as the VM's environment holds them."""
+    environ = os.environ if environ is None else environ
+    found = {name: environ.get(name, '') for name in ('SLACK_BOT_TOKEN', 'SLACK_APP_TOKEN')}
+    require(all(found.values()), 'slack_tokens_not_declared')
+    return found
+
+
 def probe(client, request):
     require(request['home']['scope_id'], 'slack_workspace_unknown')
     auth = client.auth_test()
     require(auth.get('ok') and auth.get('bot_id'), 'slack_bot_identity_failed')
     require(auth.get('team_id') == request['home']['scope_id'], 'wrong_slack_workspace')
-    socket = client.apps_connections_open(app_token=request['tokens']['SLACK_APP_TOKEN'])
+    socket = client.apps_connections_open(app_token=tokens()['SLACK_APP_TOKEN'])
     require(socket.get('ok') and socket.get('url'), 'slack_app_authentication_failed')
     return auth
 
@@ -271,7 +282,7 @@ def setup(request, client, root=HOME, probes=True):
     require(get_running_pid() is None, 'gateway_started_before_initialization')
     only_slack(root)
     check_live_slack(request['boundary'], root)
-    atomic(root / '.env', slack_env((root / '.env').read_text(), request['tokens']).encode())
+    atomic(root / '.env', slack_env((root / '.env').read_text()).encode())
     auth = client.auth_test()
     # No workspace on record (an agent troupe created from a published kit, set up the first
     # time): the bot token's own team becomes the agent's, recorded by the host and checked from
@@ -284,7 +295,7 @@ def setup(request, client, root=HOME, probes=True):
     if probes:
         check_scopes(client, auth, request['scopes'], request['boundary'])
     # The bot token was just authenticated above; only the app token remains.
-    socket = client.apps_connections_open(app_token=request['tokens']['SLACK_APP_TOKEN'])
+    socket = client.apps_connections_open(app_token=tokens()['SLACK_APP_TOKEN'])
     require(socket.get('ok') and socket.get('url'), 'slack_app_authentication_failed')
     return request['home']['scope_id']
 
@@ -304,10 +315,8 @@ def main(argv):
     request = json.loads((Path(__file__).resolve().parent / 'request.json').read_text())
     try:
         require(os.getuid() == 1000, 'wrong_guest_user')
-        tokens = request['tokens']
-        require(set(tokens) == {'SLACK_BOT_TOKEN', 'SLACK_APP_TOKEN'}, 'slack_tokens_not_declared')
         from slack_sdk import WebClient
-        client = WebClient(token=tokens['SLACK_BOT_TOKEN'], timeout=20)
+        client = WebClient(token=tokens()['SLACK_BOT_TOKEN'], timeout=20)
         if argv[0] in ('setup', 'move'):
             print(json.dumps({"status": "passed", "team": setup(request, client, probes=argv[0] == 'setup')}))
             return 0

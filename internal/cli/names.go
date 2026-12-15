@@ -1,10 +1,8 @@
 package cli
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -37,7 +35,7 @@ var fold = func() map[rune]string {
 
 // agentNames turns the name a person gives an agent into its display name (as typed, trimmed)
 // and its ID: lowercase ASCII letters and digits, accents folded, every other run of characters
-// one hyphen. The ID names the sandbox, the folders and the keys; the display name is what people
+// one hyphen. The ID names the VM, the folders and the keys; the display name is what people
 // read (its SOUL, its Slack app, troupe's progress lines).
 func agentNames(given string) (display, id string, err error) {
 	display = strings.TrimSpace(given)
@@ -78,24 +76,18 @@ func agentNames(given string) (display, id string, err error) {
 	if id == "" {
 		return "", "", errors.New("the name needs at least one Latin letter or digit, from which troupe makes its ID")
 	}
-	if !sandboxName.MatchString(id) {
+	if !vmName.MatchString(id) {
 		return "", "", fmt.Errorf("the name makes the ID %s, which is too long", id)
 	}
 	return display, id, nil
 }
 
-// displayName is how an agent is shown: the name a published agent was created with, else its
-// ID capitalized (local agents, such as those in a maintainer's kits root).
+// displayName is how an agent is shown: the name it was created with, else its ID capitalized
+// (what is left of an agent whose record is gone).
 func displayName(reg registry.Registry, id string) string {
-	data, err := os.ReadFile(filepath.Join(reg.Data, "agents", id, "source.json"))
-	if err == nil {
-		var s struct {
-			DisplayName string `json:"display_name"`
-		}
-		if json.Unmarshal(data, &s) == nil {
-			if display, check, err := agentNames(s.DisplayName); err == nil && check == id {
-				return display
-			}
+	if rec, err := registry.ReadRecord(filepath.Join(reg.Data, "agents", id)); err == nil {
+		if display, check, err := agentNames(rec.DisplayName); err == nil && check == id {
+			return display
 		}
 	}
 	return label(id)

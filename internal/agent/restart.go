@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -18,9 +17,9 @@ import (
 	"github.com/starknet-innovation/troupe/internal/progress"
 )
 
-// liveChecks holds the host lock and makes sure the agent may be changed now: sandboxd is
-// healthy, the agent is not suspended, its gateway runs, and every earlier graceful restart
-// has been confirmed. The returned function releases the lock.
+// liveChecks holds the host lock and makes sure the agent may be changed now: its gateway
+// runs, and every earlier graceful restart has been confirmed. The returned function releases
+// the lock.
 func (a *Agent) liveChecks(ctx context.Context) (func(), error) {
 	lock, err := guard.Acquire(a.Paths)
 	if err != nil {
@@ -31,14 +30,12 @@ func (a *Agent) liveChecks(ctx context.Context) (func(), error) {
 		release()
 		return nil, Failure{"preflight", class}
 	}
-	if err := a.probe(ctx); err != nil {
-		return fail("sandboxd_unhealthy")
-	}
-	if guard.Suspended(a.Paths, a.Name) {
-		return fail("suspended; " + a.Name + " may not run now")
-	}
-	if !a.active() {
-		return fail(a.Unit() + " is not running; start it with: troupe start " + a.Name)
+	if g, err := a.gateway(ctx); err != nil || !g.Active {
+		if ctx.Err() != nil {
+			release()
+			return nil, ErrInterrupted
+		}
+		return fail("the gateway is not running; start it with: troupe start " + a.Name)
 	}
 	if err := a.confirmOutstanding(ctx); err != nil {
 		release()
@@ -90,15 +87,21 @@ func (a *Agent) gatewayPID(ctx context.Context) (int, error) {
 }
 
 // restartAndConfirm records what runs now, sends Hermes's graceful restart (active turns finish,
-// new messages are queued, the process exits and its unit starts it again), then waits for it.
+// new messages are queued, the process exits and its service in the VM starts it again), then
+// waits for it.
 func (a *Agent) restartAndConfirm(ctx context.Context, receipt string, plan *Plan) error {
 	oldPID, err := a.gatewayPID(ctx)
 	if err != nil {
 		writeSummary(receipt, "failed", "restart", 1)
 		return err
 	}
-	restarts := a.unitProperty("NRestarts")
-	if err := writePrivate(filepath.Join(receipt, "others-before.txt"), []byte(othersSnapshot(a.Unit()))); err != nil {
+	before, err := a.gateway(ctx)
+	if err != nil {
+		writeSummary(receipt, "failed", "restart", 1)
+		return a.orInterrupted(ctx, Failure{"restart", "gateway_unit_unreadable; nothing restarted"})
+	}
+	restarts := before.Restarts
+	if err := writePrivate(filepath.Join(receipt, "others-before.txt"), []byte(vmsSnapshot())); err != nil {
 		return err
 	}
 	// What runs now must finish rather than be cut off; the confirmation checks each one.
@@ -160,8 +163,9 @@ func (a *Agent) confirmOutstanding(ctx context.Context) error {
 }
 
 // confirm waits up to wait for the restart a receipt requested, then checks it: a new gateway
-// process, connected and stable for the settle time; right after the restart also sandboxd and
-// other agents' holders unchanged and the planned files in place; no running work cut off; and,
+// process, connected and stable for the settle time; right after the restart also every VM's
+// own process unchanged (this agent's too: only its gateway restarts) and the planned files in
+// place; no running work cut off; and,
 // when skills were added or removed, a new session's skill index. A restart still waiting on
 // active turns is pending (ErrPending), not failed.
 func (a *Agent) confirm(ctx context.Context, receipt string, wait time.Duration, step string) error {
@@ -180,40 +184,44 @@ func (a *Agent) confirm(ctx context.Context, receipt string, wait time.Duration,
 
 	// The evidence is a new gateway process: systemd's restart count resets when a unit is
 	// stopped and started, which is a restart too.
+	active := func() (gatewayUnit, bool) {
+		g, err := a.gateway(ctx)
+		return g, err == nil && g.Active
+	}
 	deadline := time.Now().Add(wait)
 	for {
-		if a.active() && a.restarted(ctx, oldPID) {
+		if _, up := active(); up && a.restarted(ctx, oldPID) {
 			break
 		}
 		if ctx.Err() != nil {
 			return ErrInterrupted
 		}
 		if time.Now().After(deadline) {
-			if a.active() && a.gatewayStill(ctx, oldPID) {
+			if _, up := active(); up && a.gatewayStill(ctx, oldPID) {
 				a.Printer.Print(step, progress.Waiting, "Active turns are still finishing before the restart. The next troupe reseed or restart confirms it")
 				return finish("pending", "pending", 3, ErrPending)
 			}
-			return finish("failed", "verify", 1, Failure{step, "gateway_did_not_return; check " + a.Unit()})
+			return finish("failed", "verify", 1, Failure{step, "gateway_did_not_return; check " + GuestGateway + " in the VM"})
 		}
 		if err := sleep(ctx, timing.Poll); err != nil {
 			return err
 		}
 	}
-	pid := a.unitProperty("MainPID")
+	settled, _ := active()
 	if err := sleep(ctx, timing.Settle); err != nil {
 		return err
 	}
-	if !a.active() || a.unitProperty("MainPID") != pid || !a.restarted(ctx, oldPID) {
+	if now, up := active(); !up || now.signature() != settled.signature() || !a.restarted(ctx, oldPID) {
 		return finish("failed", "verify", 1, Failure{step, "gateway_not_stable"})
 	}
 	// Right after the restart, nothing else may have changed and the planned files must be in
 	// place. A restart confirmed later skips both: much may rightly have changed since.
 	if step == "restart" {
 		before, _ := os.ReadFile(filepath.Join(receipt, "others-before.txt"))
-		after := othersSnapshot(a.Unit())
+		after := vmsSnapshot()
 		writePrivate(filepath.Join(receipt, "others-after.txt"), []byte(after))
 		if string(before) != after {
-			return finish("failed", "verify", 1, Failure{step, "sandboxd_or_another_holder_changed"})
+			return finish("failed", "verify", 1, Failure{step, "a_vm_restarted"})
 		}
 		if len(plan.Files) > 0 {
 			if err := a.verifyFiles(ctx, &plan); err != nil {
@@ -300,7 +308,7 @@ func (a *Agent) gatewayStill(ctx context.Context, oldPID int) bool {
 	return int(pid) == oldPID
 }
 
-// restarted: a different gateway process runs with every platform connected.
+// restarted: a different gateway process runs with every platform it has connected.
 func (a *Agent) restarted(ctx context.Context, oldPID int) bool {
 	state, err := a.guestJSON(ctx, 120*time.Second, "state", map[string]any{"runtime": true})
 	if err != nil {
@@ -309,7 +317,8 @@ func (a *Agent) restarted(ctx context.Context, oldPID int) bool {
 	runtime, _ := state["runtime"].(map[string]any)
 	pid, _ := runtime["pid"].(float64)
 	platforms, _ := runtime["platforms"].(map[string]any)
-	if pid == 0 || int(pid) == oldPID || runtime["gateway_state"] != "running" || len(platforms) == 0 {
+	// An agent without Slack has no platform to wait for.
+	if pid == 0 || int(pid) == oldPID || runtime["gateway_state"] != "running" || (a.Slack && len(platforms) == 0) {
 		return false
 	}
 	for _, s := range platforms {
@@ -326,59 +335,11 @@ func indexed(prompt, skill string) bool {
 	return regexp.MustCompile(`(?m)^\s*- ` + regexp.QuoteMeta(skill) + `:`).MatchString(prompt)
 }
 
-func (a *Agent) unitProperty(name string) string {
-	out, _ := exec.Command("systemctl", "show", a.Unit(), "-p", name, "--value").Output()
-	return strings.TrimSpace(string(out))
-}
-
-// othersSnapshot is sandboxd and every other holder unit's identity: an update must not touch
-// them. A holder, from any agent tool on this host, is a PREFIX@NAME.service whose start is
-// gated by an ExecCondition ending in `check NAME`, as troupe's own gateways are; self, the
-// agent's own gateway, restarts by design.
-func othersSnapshot(self string) string {
-	units := []string{"sbx-daemon.service"}
-	out, _ := exec.Command("systemctl", "list-units", "--all", "--type=service", "--plain", "--no-legend", "*@*.service").Output()
-	var templated []string
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if fields := strings.Fields(line); len(fields) > 0 && fields[0] != self {
-			templated = append(templated, fields[0])
-		}
-	}
-	if len(templated) > 0 {
-		show, _ := exec.Command("systemctl", append(append([]string{"show"}, templated...), "-p", "Id", "-p", "ExecCondition")...).Output()
-		for _, block := range strings.Split(string(show), "\n\n") {
-			id, condition := "", ""
-			for _, line := range strings.Split(block, "\n") {
-				if v, ok := strings.CutPrefix(line, "Id="); ok {
-					id = v
-				} else if v, ok := strings.CutPrefix(line, "ExecCondition="); ok {
-					condition = v
-				}
-			}
-			if id != self && guardedHolder(id, condition) {
-				units = append(units, id)
-			}
-		}
-	}
-	show, _ := exec.Command("systemctl", append([]string{"show"}, append(units, "-p", "Id", "-p", "MainPID", "-p", "ActiveState")...)...).Output()
-	return string(show)
-}
-
-// guardedHolder reports whether unit, PREFIX@NAME.service, is gated by a condition whose
-// command line, as systemctl show prints it ({ path=... ; argv[]=PROGRAM ARGS ; ... }), ends
-// in `check NAME`.
-func guardedHolder(unit, condition string) bool {
-	_, instance, templated := strings.Cut(unit, "@")
-	name, service := strings.CutSuffix(instance, ".service")
-	if !templated || !service || name == "" {
-		return false
-	}
-	_, argv, found := strings.Cut(condition, "argv[]=")
-	if !found {
-		return false
-	}
-	argv, _, _ = strings.Cut(argv, " ;")
-	return strings.HasSuffix(argv, " check "+name)
+// vmsSnapshot is the identity of every agent's VM process on this host, as their host units
+// own them: a graceful restart replaces one gateway inside one VM, and no VM, this agent's
+// included, may have restarted with it.
+func vmsSnapshot() string {
+	return answer("systemctl", "show", UnitPrefix+"*.service", "-p", "Id", "-p", "MainPID", "-p", "ActiveState")
 }
 
 func readSummary(receipt string) map[string]string {

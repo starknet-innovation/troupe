@@ -7,8 +7,8 @@
 //
 // A job still runs as the agent's own user, on the VM's interpreter and tools, so what it
 // reports is what the VM shows. That catches misconfiguration; it is no proof against a
-// compromised agent, which controls the VM. Only host-side facts (sbx's inventory, systemd,
-// containerd's state) are.
+// compromised agent, which controls the VM. Only host-side facts (msb's inventory, the VM's
+// process) are.
 package guest
 
 import (
@@ -24,7 +24,7 @@ import (
 	"time"
 
 	"github.com/starknet-innovation/troupe"
-	"github.com/starknet-innovation/troupe/internal/sbx"
+	"github.com/starknet-innovation/troupe/internal/msb"
 )
 
 // Python is the image's Debian interpreter, which asks Hermes's own package manager (pm/) for
@@ -126,30 +126,30 @@ fi
 // tools do.
 const Hermes = "/opt/hermes"
 
-// Run sends the job files and runs job in the VM in one sbx exec, returning its stdout.
-func Run(ctx context.Context, runner sbx.Runner, name, job string, args ...string) ([]byte, error) {
+// Run sends the job files and runs job in the VM in one msb exec, returning its stdout.
+func Run(ctx context.Context, runner msb.Runner, name, job string, args ...string) ([]byte, error) {
 	return RunWithin(ctx, runner, 120*time.Second, name, job, args...)
 }
 
 // RunWithin is Run with its own deadline for the whole call.
-func RunWithin(ctx context.Context, runner sbx.Runner, timeout time.Duration, name, job string, args ...string) ([]byte, error) {
+func RunWithin(ctx context.Context, runner msb.Runner, timeout time.Duration, name, job string, args ...string) ([]byte, error) {
 	return RunRequest(ctx, runner, timeout, name, nil, job, args...)
 }
 
 // RunRequest is RunWithin with a request the job reads from request.json.
-func RunRequest(ctx context.Context, runner sbx.Runner, timeout time.Duration, name string, request []byte, job string, args ...string) ([]byte, error) {
+func RunRequest(ctx context.Context, runner msb.Runner, timeout time.Duration, name string, request []byte, job string, args ...string) ([]byte, error) {
 	return RunFiles(ctx, runner, timeout, name, request, nil, job, args...)
 }
 
 // RunFiles is RunRequest with extra files beside the jobs.
-func RunFiles(ctx context.Context, runner sbx.Runner, timeout time.Duration, name string, request []byte, extra []File, job string, args ...string) ([]byte, error) {
+func RunFiles(ctx context.Context, runner msb.Runner, timeout time.Duration, name string, request []byte, extra []File, job string, args ...string) ([]byte, error) {
 	stream, err := archive(request, extra)
 	if err != nil {
 		return nil, err
 	}
-	argv := append([]string{"exec", "-i", "--workdir", Hermes, name, "sh", "-c", runScript, "sh", Python, Hermes, job}, args...)
-	return runner.Output(ctx, sbx.Call{Args: argv, Stdin: bytes.NewReader(stream), Timeout: timeout, Private: true,
-		Limit: answerLimit(job, args)})
+	command := append([]string{"sh", "-c", runScript, "sh", Python, Hermes, job}, args...)
+	return runner.Exec(ctx, msb.Guest{Name: name, Workdir: Hermes, Command: command},
+		msb.Call{Stdin: bytes.NewReader(stream), Timeout: timeout, Limit: answerLimit(job, args)})
 }
 
 // MaxFilesAnswer caps update read's answer, which carries the agent's seeded files as base64
@@ -173,7 +173,7 @@ func answerLimit(job string, args []string) int64 {
 	if limit, ok := fileJobs[job]; ok {
 		return limit
 	}
-	return sbx.MaxAnswer
+	return msb.MaxAnswer
 }
 
 // local is a clean relative path that stays inside the jobs' folder.

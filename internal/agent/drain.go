@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/starknet-innovation/troupe/internal/guard"
 	"github.com/starknet-innovation/troupe/internal/progress"
 )
 
@@ -39,23 +38,15 @@ var since = time.Since
 // written inside the agent's VM.
 var workLabel = regexp.MustCompile(`^[a-z]{1,16}( [0-9]{1,5}m)?$`)
 
-// precheck probes sandboxd, refuses a suspended agent and reports whether its VM runs; a
-// drain never execs into a stopped VM, which would boot it.
+// precheck reports whether the agent's VM runs; a drain never execs into a stopped VM, which
+// would boot it.
 func (a *Agent) precheck(ctx context.Context) (running bool, err error) {
-	if err := a.probe(ctx); err != nil {
+	records, err := a.Runner.Inventory(ctx)
+	if err != nil {
 		if ctx.Err() != nil {
 			return false, ErrInterrupted
 		}
-		a.Printer.Print("drain", progress.Failed, "The sandbox daemon is not healthy")
-		return false, ErrDrainFailed
-	}
-	if guard.Suspended(a.Paths, a.Name) {
-		a.Printer.Print("drain", progress.Failed, a.Name+" may not run now")
-		return false, ErrDrainFailed
-	}
-	records, err := a.Runner.Inventory(ctx)
-	if err != nil {
-		a.Printer.Print("drain", progress.Failed, "The sandbox inventory is unreadable")
+		a.Printer.Print("drain", progress.Failed, "The VM inventory is unreadable")
 		return false, ErrDrainFailed
 	}
 	return records[a.Name].Status == "running", nil
@@ -71,7 +62,7 @@ func (a *Agent) Drain(ctx context.Context, capMinutes int) (err error) {
 		return err
 	}
 	if !running {
-		a.Printer.Print("drain", progress.Skipped, "The sandbox is not running, so nothing is in progress")
+		a.Printer.Print("drain", progress.Skipped, "The VM is not running, so nothing is in progress")
 		return nil
 	}
 	// Engaged before the first call: the call writes the marker before it reads the status,
@@ -79,7 +70,7 @@ func (a *Agent) Drain(ctx context.Context, capMinutes int) (err error) {
 	engaged := true
 	defer func() {
 		if err != nil && engaged {
-			a.releaseDrain()
+			a.quietCancel()
 		}
 	}()
 	status, callErr := a.call(ctx, drainCall, "drain", "engage")
@@ -92,7 +83,7 @@ func (a *Agent) Drain(ctx context.Context, capMinutes int) (err error) {
 	}
 	// Only an explicit "not running" skips; unreadable output fails in the loop below.
 	if status["running"] == false {
-		a.releaseDrain() // a later gateway start in this boot would otherwise begin drained
+		a.quietCancel() // a later gateway start in this boot would otherwise begin drained
 		engaged = false
 		a.Printer.Print("drain", progress.Skipped, "The gateway is not running, so nothing is in progress")
 		return nil
@@ -195,7 +186,7 @@ func (a *Agent) CancelDrain(ctx context.Context) error {
 		return err
 	}
 	if !running {
-		a.Printer.Print("drain", progress.Skipped, "The sandbox is not running, so nothing is in progress")
+		a.Printer.Print("drain", progress.Skipped, "The VM is not running, so nothing is in progress")
 		return nil
 	}
 	if _, err := a.call(ctx, drainCall, "drain", "cancel"); err != nil {
@@ -207,14 +198,4 @@ func (a *Agent) CancelDrain(ctx context.Context) error {
 	}
 	a.Printer.Print("drain", progress.OK, "The gateway accepts new work again")
 	return nil
-}
-
-// releaseDrain clears a marker this command wrote, even after an interruption: it runs
-// detached from the terminal, so a second Ctrl+C cannot cut it short.
-func (a *Agent) releaseDrain() {
-	cleanup := *a
-	cleanup.Runner.Detached = true
-	if _, err := cleanup.call(context.Background(), drainCall, "drain", "cancel"); err != nil {
-		a.Printer.Print("drain", progress.Failed, "Could not clear the drain marker. Run: troupe drain "+a.Name+" --cancel")
-	}
 }
