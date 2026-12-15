@@ -38,6 +38,19 @@ type Service struct {
 	Env         string
 	Hosts       []string
 	Value       string
+	// Carrier, on microsandbox, is the variable the key travels in: read from the host's
+	// environment by msb, and set in the VM to a placeholder. Empty means Env. A placeholder
+	// service has one of its own, so the VM's environment never holds a variable of the
+	// service's real name (the agent's .env does, once the service is set up).
+	Carrier string
+}
+
+// Variable is the variable the service's key travels in on microsandbox.
+func (s Service) Variable() string {
+	if s.Carrier != "" {
+		return s.Carrier
+	}
+	return s.Env
 }
 
 // placeholderFile is the local base kit file that declares an agent's placeholder services;
@@ -418,7 +431,7 @@ func (s *Store) decrypts(svc Service, path string) bool {
 func (s *Store) Environ(ctx context.Context) ([]string, error) {
 	var env []string
 	for _, svc := range s.Services {
-		if !envName.MatchString(svc.Env) {
+		if !envName.MatchString(svc.Variable()) {
 			return nil, Failure{svc.Name + "_has_no_variable"}
 		}
 		path := s.File(svc)
@@ -436,7 +449,7 @@ func (s *Store) Environ(ctx context.Context) ([]string, error) {
 		if err != nil || value == "" || strings.ContainsAny(value, "\x00\r\n") {
 			return nil, Failure{svc.Name + "_does_not_decrypt"}
 		}
-		env = append(env, svc.Env+"="+value)
+		env = append(env, svc.Variable()+"="+value)
 	}
 	return env, nil
 }

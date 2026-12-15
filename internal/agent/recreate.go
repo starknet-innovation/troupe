@@ -182,6 +182,18 @@ func (a *Agent) Recreate(ctx context.Context, o RecreateOptions) (err error) {
 		if !readReceipt(r.t.file("cutover.json"), &cutover) || cutover.NewID != current.ID {
 			return Failure{r.label, "unexpected_vm_identity"}
 		}
+		// A microsandbox VM that has not passed its fresh checks is not kept: what made it
+		// fail (its image, its secrets) is fixed only by building it again, which is quick.
+		if r.Runner.Micro() && !r.t.has("seeds.json") && !r.t.has("activation-attempted.json") {
+			if err := r.step(ctx, "creation", func(ctx context.Context) error {
+				if err := r.discardMicro(ctx); err != nil {
+					return err
+				}
+				return r.create(ctx)
+			}); err != nil {
+				return err
+			}
+		}
 	}
 	if r.t.has("activation-attempted.json") {
 		if err := r.resumeActivation(ctx); err != nil {

@@ -320,7 +320,10 @@ func microServices(services []secret.Service, base string) ([]secret.Service, er
 	}
 	for i, svc := range services {
 		if svc.Placeholder {
-			services[i].Value = "$MSB_" + svc.Env
+			// Its own variable: the VM's environment holds every secret's, and one named like
+			// the real token would read as a credential the agent has not been given yet.
+			services[i].Carrier = "TROUPE_" + svc.Env
+			services[i].Value = "$MSB_" + services[i].Carrier
 			continue
 		}
 		k, ok := kit[svc.Name]

@@ -119,8 +119,12 @@ func (r *recreation) microEnvNames(ctx context.Context) ([]string, error) {
 			names[name] = true
 		}
 	}
+	// A native service's tool reads its variable; a placeholder service's is in the agent's
+	// .env, so the gateway needs nothing of it from the VM's environment.
 	for _, svc := range r.o.Secrets.Services {
-		names[svc.Env] = true
+		if !svc.Placeholder {
+			names[svc.Variable()] = true
+		}
 	}
 	var sorted []string
 	for name := range names {
@@ -212,7 +216,7 @@ func (r *recreation) microCreateArgs() []string {
 	}
 	args = append(args, microPolicy...)
 	for _, svc := range r.o.Secrets.Services {
-		args = append(args, "--secret", svc.Env+"@"+strings.Join(svc.Hosts, ","))
+		args = append(args, "--secret", svc.Variable()+"@"+strings.Join(svc.Hosts, ","))
 	}
 	return args
 }
@@ -241,6 +245,28 @@ func (r *recreation) provisionMicro(ctx context.Context, step string) error {
 	}
 	return writeReceipt(r.t.file("cutover.json"), map[string]any{"created_at": now(), "old_id": r.pre.OldID,
 		"new_id": newID, "target_hermes": r.pre.TargetHermes, "state": "created"})
+}
+
+// discardMicro removes the VM an earlier run of this creation made and its receipt, so the
+// creation makes it again. Only for a VM nothing has been set up in.
+func (r *recreation) discardMicro(ctx context.Context) error {
+	const step = "creation"
+	r.Printer.Print(step, progress.Info, "Discarding the VM the earlier run made: it did not pass its fresh checks")
+	if err := r.systemctl("stop", r.Unit()); err != nil {
+		return Failure{step, "vm_unit_stop_failed"}
+	}
+	if _, err := r.Runner.Output(ctx, sbx.Call{Args: []string{"rm", r.Name, "--force"}, Timeout: 5 * time.Minute}); err != nil {
+		return Failure{step, "sandbox_remove_failed"}
+	}
+	if records, err := r.Runner.Inventory(ctx); err != nil || records[r.Name].ID != "" || !r.vmGone(r.Name) {
+		return Failure{step, "sandbox_not_removed"}
+	}
+	// msb's copy of the image goes too: the creation loads the one it builds.
+	r.microRemoveImage(ctx)
+	if err := os.Remove(r.t.file("cutover.json")); err != nil {
+		return Failure{step, "cutover_receipt_not_removed"}
+	}
+	return nil
 }
 
 // adoptMicro makes the host unit the owner of the agent's VM and waits until the VM's services
