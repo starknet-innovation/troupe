@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/starknet-innovation/troupe/internal/guard"
 )
 
 // fileTier gives jane the plain-file key tier, which needs neither sudo nor systemd-creds, and
@@ -132,5 +134,39 @@ func TestSecretSetAddsAServiceTheKitDeclares(t *testing.T) {
 	// Rotating a key the agent has records nothing twice.
 	if code, out, errs := run("secret", "set", "jane", "search"); code != 0 || strings.Join(record(t, folder).Services, ",") != "model,slack-bot,search" {
 		t.Fatalf("a rotation: exit %d\n%s%s", code, out, errs)
+	}
+}
+
+// With a run that stopped partway open, a key the agent has can be rotated, which is how a run
+// that stopped on it is finished; a new service is refused before its key is asked.
+func TestSecretSetWithAnUnfinishedRun(t *testing.T) {
+	h, _ := home(t)
+	folder := publishedAgent(t, h)
+	fileTier(t, h, "model", "slack-bot")
+	if err := os.MkdirAll(filepath.Join(h, ".local/state/sandbox-replacements/jane/current"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	defer func(saved func(context.Context) func(string) ([]byte, error)) { readSecret = saved }(readSecret)
+	asked := 0
+	readSecret = func(context.Context) func(string) ([]byte, error) {
+		return func(string) ([]byte, error) { asked++; return []byte("a-new-value"), nil }
+	}
+	if code, _, errs := run("secret", "set", "jane", "search"); code != 1 || asked != 0 || !strings.Contains(errs, "stopped partway; finish it first") {
+		t.Fatalf("a new service: exit %d, asked %d: %s", code, asked, errs)
+	}
+	if code, out, errs := run("secret", "set", "jane", "model"); code != 0 || asked != 1 || !strings.Contains(out, "secret model: ok. Stored.") {
+		t.Fatalf("a rotation: exit %d, asked %d\n%s%s", code, asked, out, errs)
+	}
+	if got := strings.Join(record(t, folder).Services, ","); got != "model,slack-bot" {
+		t.Fatalf("recorded %s", got)
+	}
+	// While that run is at work nothing is asked or stored.
+	lock, err := guard.AcquireFile(filepath.Join(h, ".local/state/sandbox-replacements/jane/maintenance.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	if code, _, errs := run("secret", "set", "jane", "model"); code != 1 || asked != 1 || !strings.Contains(errs, "nothing changed") {
+		t.Fatalf("a busy agent: exit %d, asked %d: %s", code, asked, errs)
 	}
 }

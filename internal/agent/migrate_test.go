@@ -183,6 +183,99 @@ func TestActivationRetryStartsWithoutRestoring(t *testing.T) {
 	r.order("systemctl enable hermes-vm@ada.service", "guest systemctl enable --now hermes-gateway.service", "job ready", "job selftest")
 }
 
+// A move that stopped on a bad key is finished by rotating it: secret set restarts the new VM,
+// which holds the agent's state by then, and the next run only checks again.
+func TestAMoveThatStoppedOnAKeyGoesOnWithANewOne(t *testing.T) {
+	r := newMigrateRig(t)
+	r.write("fail-selftest", "")
+	if err := r.migrate(); err == nil {
+		t.Fatal("passed")
+	}
+	r.remove("calls")
+	r.write("secrets-ada", "MODEL_API_KEY api.example.com\n")
+	if err := r.agent.Rekey(r.ctx, modelKey); err != nil {
+		t.Fatalf("%v\n%s", err, r.calls())
+	}
+	r.order("job drain engage", "systemctl stop hermes-vm@ada.service", "systemctl start hermes-vm@ada.service", "job ready")
+	r.remove("calls")
+	r.remove("fail-selftest")
+	if err := r.migrate(); err != nil {
+		t.Fatalf("resume: %v\n%s", err, r.calls())
+	}
+	if strings.Contains(r.calls(), "job restore") || strings.Contains(r.calls(), "msb create") || r.completedMigrations() == nil {
+		t.Fatalf("calls:\n%s", r.calls())
+	}
+}
+
+// Before the new VM's first start the key is only stored, and that VM stopped so that it reads
+// it: the gateway never starts in a VM that is half restored.
+func TestAKeyRotatedBeforeTheFirstStartWaitsForTheNextRun(t *testing.T) {
+	r := newMigrateRig(t)
+	r.write("fail-slack-move", "")
+	if err := r.migrate(); err == nil {
+		t.Fatal("passed")
+	}
+	r.remove("calls")
+	r.write("secrets-ada", "MODEL_API_KEY api.example.com\n")
+	if err := r.agent.Rekey(r.ctx, modelKey); err != nil {
+		t.Fatalf("%v\n%s", err, r.calls())
+	}
+	if !r.has("systemctl stop hermes-vm@ada.service") || strings.Contains(r.calls(), "systemctl start") || strings.Contains(r.calls(), "job ") ||
+		!strings.Contains(r.out.String(), "run it again, and it goes on with this key") {
+		t.Fatalf("calls:\n%s\n%s", r.calls(), r.out.String())
+	}
+	r.remove("calls")
+	r.remove("fail-slack-move")
+	if err := r.migrate(); err != nil {
+		t.Fatalf("resume: %v\n%s", err, r.calls())
+	}
+	r.order("systemctl start hermes-vm@ada.service", "job restore", "guest systemctl enable --now hermes-gateway.service", "job selftest")
+}
+
+// A gateway that never came up after the new VM's activation is started by the next run, not by
+// the key: no command waits for one nothing starts.
+func TestAKeyRotatedAfterAFailedFirstStartWaitsForTheNextRun(t *testing.T) {
+	r := newMigrateRig(t)
+	r.write("fail-gateway-start", "")
+	if err := r.migrate(); failureClass(err) != "gateway_start_failed" {
+		t.Fatalf("err %v", err)
+	}
+	r.remove("fail-gateway-start")
+	r.remove("calls")
+	r.write("secrets-ada", "MODEL_API_KEY api.example.com\n")
+	if err := r.agent.Rekey(r.ctx, modelKey); err != nil || strings.Contains(r.calls(), "job ready") {
+		t.Fatalf("%v\n%s", err, r.calls())
+	}
+	if err := r.migrate(); err != nil {
+		t.Fatalf("resume: %v\n%s", err, r.calls())
+	}
+	r.order("systemctl stop hermes-vm@ada.service", "systemctl start hermes-vm@ada.service", "guest systemctl enable --now hermes-gateway.service", "job selftest")
+}
+
+// A reset that failed before it replaced the VM leaves the old agent at work: a rotated key
+// reaches it by a restart, whatever becomes of the reset.
+func TestAKeyRotatedAfterAFailedResetReachesTheOldAgent(t *testing.T) {
+	for name, plant := range map[string]string{"the drain failed": "fail-drain", "the removal failed": "fail-remove"} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.write(plant, "1")
+			if err := r.run(); err == nil {
+				t.Fatal("passed")
+			}
+			r.remove(plant)
+			r.remove("calls")
+			r.write("secrets-ada", "MODEL_API_KEY api.example.com\n")
+			if err := r.agent.Rekey(r.ctx, modelKey); err != nil {
+				t.Fatalf("%v\n%s", err, r.calls())
+			}
+			r.order("job drain engage", "systemctl stop hermes-vm@ada.service", "systemctl start hermes-vm@ada.service", "job ready")
+			if !strings.Contains(r.out.String(), "The VM uses the stored key from this start on") {
+				t.Fatalf("output:\n%s", r.out.String())
+			}
+		})
+	}
+}
+
 // A move that fails its check never finishes: the transaction stays open for a rerun.
 func TestAFailedCheckNeverFinishes(t *testing.T) {
 	r := newMigrateRig(t)

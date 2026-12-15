@@ -68,8 +68,14 @@ func secretCommand(e env, args []string) int {
 	if err != nil {
 		return fail(e, err)
 	}
-	if agent.Open(name) {
+	// A run that stopped partway may have stopped on this very key: rotating one is how it gets
+	// finished. A new service would change what that run was started with.
+	if added && agent.Open(name) {
 		return fail(e, fmt.Errorf("an earlier run on %s stopped partway; finish it first (run it again)", name))
+	}
+	// A run under way has read the keys it goes on with: this one would be stored and not used.
+	if a.Busy() {
+		return fail(e, fmt.Errorf("another troupe command is at work on this machine; nothing changed, try again once it is done"))
 	}
 	// sudo before the key is asked: storing it and restarting the VM's unit both need it.
 	stopSudo, err := askSudo(e.ctx)

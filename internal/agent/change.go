@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"time"
 
+	"github.com/starknet-innovation/troupe/internal/guard"
 	"github.com/starknet-innovation/troupe/internal/guest"
 	"github.com/starknet-innovation/troupe/internal/msb"
 	"github.com/starknet-innovation/troupe/internal/progress"
@@ -167,6 +170,14 @@ func (a *Agent) Rekey(ctx context.Context, svc secret.Service) error {
 		return a.orInterrupted(ctx, Failure{"secret", "inventory_unreadable; the key is stored"})
 	}
 	record, exists := records[a.Name]
+	if exists && a.awaitsRun(ctx, record.ID) {
+		// A VM reads its keys only when it starts: stopped, it is started by that run.
+		if err := a.systemctl("stop", a.Unit()); err != nil {
+			return Failure{"secret", "vm_unit_stop_failed; the key is stored"}
+		}
+		a.Printer.Print("secret", progress.Info, "Stored; an earlier run stopped partway: run it again, and it goes on with this key")
+		return nil
+	}
 	if !exists {
 		a.Printer.Print("secret", progress.Info, "Stored; the agent's VM does not exist yet, and its creation declares the key")
 		return nil
@@ -189,6 +200,42 @@ func (a *Agent) Rekey(ctx context.Context, svc secret.Service) error {
 	}
 	a.Printer.Print("secret", progress.Info, "The VM uses the stored key from this start on")
 	return nil
+}
+
+// awaitsRun reports whether only the run that stopped partway may bring this VM's gateway up: the
+// VM is the one that run made and its gateway does not run yet, or a move authorized the removal
+// of the old one, whose state is in its backup. Any other VM is an agent's like any other: the
+// old one, which a run that failed before replacing it leaves at work, or a new one at work.
+func (a *Agent) awaitsRun(ctx context.Context, id string) bool {
+	if a.moving() {
+		return true
+	}
+	for _, current := range []string{"current", filepath.Join("reseed", "current")} {
+		t := transaction{current: filepath.Join(a.stateRoot(), a.Name, current)}
+		var pre struct {
+			OldID string `json:"old_id"`
+		}
+		if readReceipt(t.file("preflight.json"), &pre) && pre.OldID != id {
+			g, err := a.gateway(ctx)
+			return err == nil && !g.Active
+		}
+	}
+	return false
+}
+
+// Busy reports whether another troupe command is changing an agent of this machine now.
+func (a *Agent) Busy() bool {
+	for _, path := range []string{filepath.Join(a.Paths.Pairs, "maintenance.lock"), filepath.Join(a.stateRoot(), a.Name, "maintenance.lock")} {
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
+		lock, err := guard.AcquireFile(path)
+		if err != nil {
+			return true
+		}
+		lock.Release()
+	}
+	return false
 }
 
 // SecretProblems compares what msb holds for a VM with the services the agent has keys for: by

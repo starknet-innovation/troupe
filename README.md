@@ -229,7 +229,8 @@ as in every command, only confirms an agent over the machine's budget.
 [key protection](#key-protection). A VM takes its keys when it starts, so `set` then lets a
 running agent finish its work and starts its VM again (the same VM, with everything on it); a
 service the VM does not have yet is declared to it first (`msb modify NAME --secret
-VARIABLE@HOSTS`). `troupe secret check AGENT` proves every key stored and readable, and
+VARIABLE@HOSTS`). An upgrade, rebuild or reset that stopped on a bad key is finished by rotating that
+key and running the command again. `troupe secret check AGENT` proves every key stored and readable, and
 declared to the VM for exactly the hosts its kit names, without showing one. An agent's
 services are those its kit's label declares.
 
