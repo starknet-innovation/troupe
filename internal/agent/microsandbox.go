@@ -98,6 +98,9 @@ root = "/var/lib/docker/containerd"
 
 // microEnvNames are the variables the gateway's service takes from the VM's environment: the
 // image's own (its PATH and tool settings), the agent's placeholders and Hermes's write root.
+// microTrust are the variables msb sets in the VM to name its certificate authority.
+var microTrust = []string{"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"}
+
 func (r *recreation) microEnvNames(ctx context.Context) ([]string, error) {
 	out, err := exec.CommandContext(ctx, "docker", "image", "inspect", "--format",
 		"{{range .Config.Env}}{{println .}}{{end}}", r.o.Kit.Reference).Output()
@@ -105,6 +108,12 @@ func (r *recreation) microEnvNames(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	names := map[string]bool{"HERMES_WRITE_SAFE_ROOT": true}
+	// msb answers for the hosts a key is for with its own certificate authority, and says where
+	// that authority is with these: without them the gateway trusts no such host, its model
+	// provider first.
+	for _, name := range microTrust {
+		names[name] = true
+	}
 	for _, line := range strings.Split(string(out), "\n") {
 		if name, _, ok := strings.Cut(line, "="); ok && envLine.MatchString(name+"=") {
 			names[name] = true

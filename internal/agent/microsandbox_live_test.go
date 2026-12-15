@@ -142,6 +142,18 @@ func TestMicrosandboxLive(t *testing.T) {
 	if err := a.microGatewayStart(ctx); err != nil {
 		fail("gateway start", err)
 	}
+	// The gateway, in its own environment, trusts the host its key is for: msb answers for that
+	// host with its own certificate authority. Only a TLS handshake: no request, no inference.
+	trusted := `set -eu
+pid=$(systemctl show -p MainPID --value ` + GuestGateway + `)
+bundle=$(tr '\0' '\n' </proc/"$pid"/environ | sed -n 's/^SSL_CERT_FILE=//p')
+env -i ${bundle:+SSL_CERT_FILE="$bundle"} /usr/bin/python3 -I -c '
+import socket, ssl
+with socket.create_connection(("api.venice.ai", 443), timeout=20) as raw:
+    ssl.create_default_context().wrap_socket(raw, server_hostname="api.venice.ai").close()'`
+	if err := a.guestRoot(ctx, time.Minute, "sh", "-c", trusted); err != nil {
+		fail("the gateway's trust of its provider", err)
+	}
 	ready("first start")
 
 	// A stop shuts the gateway and the VM down; a start with the keys brings both back, the
