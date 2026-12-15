@@ -306,7 +306,7 @@ What differs from a Docker Sandbox agent:
   which stops the gateway first). The VM needs no daemon and no holder: it is one process,
   and it keeps running with nothing attached.
 - **Keys.** `msb` takes each key from the environment of the command that starts the VM, keeps
-  it in the VM's process and gives the VM a placeholder (`$MSB_VARIABLE`). troupe decrypts the
+  it in the VM's process and gives the VM a placeholder (for a native key the same `proxy-managed` the kits send on Docker Sandbox). troupe decrypts the
   keys only for that command, at every start.
 - **Network.** Only DNS and HTTPS (port 443) to public addresses leave the VM. `msb` decrypts
   HTTPS only to the hosts a key is for, to put the key in; every other host's TLS passes

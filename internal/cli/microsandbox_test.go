@@ -78,7 +78,8 @@ func TestMicroServicesGiveEveryServiceAVariableAndHosts(t *testing.T) {
 	// The placeholder the agent's .env holds is microsandbox's, which the VM's proxy swaps.
 	// It travels in a variable of its own: the VM's environment must not hold one named like
 	// the real token before the agent's .env is given it (a kit's seed check refuses that).
-	if got[1].Value != "$MSB_TROUPE_CHAT_BOT_TOKEN" || got[1].Env != "CHAT_BOT_TOKEN" || got[1].Variable() != "TROUPE_CHAT_BOT_TOKEN" {
+	// The placeholder the agent's .env holds stays the kit's, as on Docker Sandbox.
+	if got[1].Value != "sbx-cs-ada-chat-bot" || got[1].Env != "CHAT_BOT_TOKEN" || got[1].Variable() != "TROUPE_CHAT_BOT_TOKEN" {
 		t.Errorf("placeholder service: %+v", got[1])
 	}
 	if got[0].Variable() != "VENICE_API_KEY" {

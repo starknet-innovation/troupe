@@ -81,7 +81,15 @@ func TestMicrosandboxLive(t *testing.T) {
 	if err != nil {
 		fail("keys", err)
 	}
-	if _, err := a.Runner.MicroCall(ctx, sbx.Call{Args: r.microCreateArgs(), Keys: keys, Timeout: 30 * time.Minute}); err != nil {
+	conf, err := r.microSecrets()
+	if err != nil {
+		fail("secrets", err)
+	}
+	secrets := filepath.Join(work, "secrets.yaml")
+	if err := os.WriteFile(secrets, []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Runner.MicroCall(ctx, sbx.Call{Args: r.microCreateArgs(secrets), Keys: keys, Timeout: 30 * time.Minute}); err != nil {
 		fail("create", err)
 	}
 	records, err := a.Runner.Inventory(ctx)
@@ -97,7 +105,7 @@ func TestMicrosandboxLive(t *testing.T) {
 			t.Fatal("the VM's environment holds the key")
 		}
 	}
-	if err != nil || string(seen) != "$MSB_VENICE_API_KEY"+"seeded\n" {
+	if err != nil || string(seen) != nativePlaceholder+"seeded\n" {
 		t.Fatalf("placeholder and seed in the VM: %d bytes, not the expected ones (%v)", len(seen), err)
 	}
 

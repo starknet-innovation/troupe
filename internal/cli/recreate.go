@@ -308,7 +308,7 @@ var nativeVariables = map[string]string{"venice": "VENICE_API_KEY", "github": "G
 // microServices gives every service what microsandbox needs to inject its key: the variable
 // that holds the placeholder and the hosts the key may go to. A native service's come from
 // the kit's services.json; a placeholder service keeps its own, with microsandbox's
-// placeholder ($MSB_VARIABLE) in place of the kit's.
+// own variable to travel in.
 func microServices(services []secret.Service, base string) ([]secret.Service, error) {
 	declared, err := secret.KitServices(base)
 	if err != nil {
@@ -323,7 +323,6 @@ func microServices(services []secret.Service, base string) ([]secret.Service, er
 			// Its own variable: the VM's environment holds every secret's, and one named like
 			// the real token would read as a credential the agent has not been given yet.
 			services[i].Carrier = "TROUPE_" + svc.Env
-			services[i].Value = "$MSB_" + services[i].Carrier
 			continue
 		}
 		k, ok := kit[svc.Name]

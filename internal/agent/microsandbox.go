@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -202,10 +203,9 @@ func (r *recreation) microBuild(ctx context.Context, step string) error {
 }
 
 // microCreateArgs is the msb create call for the agent's VM: its declared size (fixed, so the
-// maximum equals it), its disks, the network policy and one secret per service. A secret is
-// named by its variable and its hosts only; msb reads the value from the environment of each
-// start, and the VM sees a placeholder.
-func (r *recreation) microCreateArgs() []string {
+// maximum equals it), its disks, the network policy and its secrets, declared in the file conf
+// (microSecrets).
+func (r *recreation) microCreateArgs(conf string) []string {
 	k := r.o.Kit
 	args := []string{"create", microImage(r.Name), "--name", r.Name, "--pull", "never", "--init", "auto",
 		"--cpus", fmt.Sprint(k.CPUs), "--max-cpus", fmt.Sprint(k.CPUs),
@@ -214,11 +214,36 @@ func (r *recreation) microCreateArgs() []string {
 	if k.DockerGiB > 0 {
 		args = append(args, "--mount-owned", fmt.Sprintf("/var/lib/docker:kind=disk,size=%dG", k.DockerGiB))
 	}
-	args = append(args, microPolicy...)
+	return append(append(args, microPolicy...), "--secret-conf", conf)
+}
+
+// nativePlaceholder is what a VM holds in place of a native service's key. It is the value
+// the kits' own scripts send for such a key (Docker Sandbox's), so a kit runs unchanged.
+const nativePlaceholder = "proxy-managed"
+
+// microSecrets is msb's declaration of the agent's secrets, one per service: the variable its
+// key travels in (msb reads the key from that variable in the environment of each start), the
+// placeholder the VM sends in the key's place, and the hosts msb swaps it for the key on. It
+// holds no key. A placeholder service keeps the placeholder its kit gave it, so the agent's
+// .env is the same on both backends.
+func (r *recreation) microSecrets() (string, error) {
+	var conf strings.Builder
 	for _, svc := range r.o.Secrets.Services {
-		args = append(args, "--secret", svc.Variable()+"@"+strings.Join(svc.Hosts, ","))
+		placeholder := nativePlaceholder
+		if svc.Placeholder {
+			placeholder = svc.Value
+		}
+		if !envLine.MatchString(svc.Variable()+"=") || len(placeholder) < 8 || len(svc.Hosts) == 0 {
+			return "", fmt.Errorf("%s_not_declarable", svc.Name)
+		}
+		hosts := make([]string, len(svc.Hosts))
+		for i, host := range svc.Hosts {
+			hosts[i] = strconv.Quote(host)
+		}
+		fmt.Fprintf(&conf, "%s:\n  value: { \"$msb_env\": %s }\n  placeholder: %s\n  allow: [%s]\n",
+			svc.Variable(), strconv.Quote(svc.Variable()), strconv.Quote(placeholder), strings.Join(hosts, ", "))
 	}
-	return args
+	return conf.String(), nil
 }
 
 // provisionMicro creates the agent's VM with microsandbox: it builds the image and creates the
@@ -235,7 +260,14 @@ func (r *recreation) provisionMicro(ctx context.Context, step string) error {
 	if err != nil {
 		return Failure{step, "secret_" + err.Error()}
 	}
-	if _, err := r.Runner.MicroCall(ctx, sbx.Call{Args: r.microCreateArgs(), Keys: keys, Timeout: 30 * time.Minute}); err != nil {
+	conf, err := r.microSecrets()
+	if err != nil {
+		return Failure{step, "secret_" + err.Error()}
+	}
+	if err := os.WriteFile(r.t.file("secrets.yaml"), []byte(conf), 0o600); err != nil {
+		return err
+	}
+	if _, err := r.Runner.MicroCall(ctx, sbx.Call{Args: r.microCreateArgs(r.t.file("secrets.yaml")), Keys: keys, Timeout: 30 * time.Minute}); err != nil {
 		return Failure{step, "sandbox_create_failed"}
 	}
 	records, err := r.Runner.Inventory(ctx)
@@ -251,7 +283,7 @@ func (r *recreation) provisionMicro(ctx context.Context, step string) error {
 // creation makes it again. Only for a VM nothing has been set up in.
 func (r *recreation) discardMicro(ctx context.Context) error {
 	const step = "creation"
-	r.Printer.Print(step, progress.Info, "Discarding the VM the earlier run made: it did not pass its fresh checks")
+	r.Printer.Print(step, progress.Info, "Discarding the VM the earlier run made: an unfinished creation builds it again")
 	if err := r.systemctl("stop", r.Unit()); err != nil {
 		return Failure{step, "vm_unit_stop_failed"}
 	}
@@ -265,6 +297,10 @@ func (r *recreation) discardMicro(ctx context.Context) error {
 	r.microRemoveImage(ctx)
 	if err := os.Remove(r.t.file("cutover.json")); err != nil {
 		return Failure{step, "cutover_receipt_not_removed"}
+	}
+	// The new VM passes its fresh checks itself.
+	if err := os.Remove(r.t.file("seeds.json")); err != nil && !os.IsNotExist(err) {
+		return Failure{step, "seed_receipt_not_removed"}
 	}
 	return nil
 }
