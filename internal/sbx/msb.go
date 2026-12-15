@@ -56,18 +56,29 @@ func MicroInstalled() bool {
 }
 
 // MicroHome is where troupe keeps microsandbox's state (VM disks, the image cache), apart from
-// any microsandbox the user runs by hand: $TROUPE_MSB_HOME, else ~/.local/share/troupe/msb.
+// any microsandbox the user runs by hand: $TROUPE_MSB_HOME, else ~/.troupe/msb. It is not
+// under ~/.local/share with troupe's other data: msb refuses a state folder any ancestor of
+// which, below the home folder, another account could write to, and ~/.local is commonly
+// group-writable (a 0002 umask makes it so). ~/.troupe is troupe's own, made private.
 func MicroHome() string {
 	if home := os.Getenv("TROUPE_MSB_HOME"); home != "" {
 		return home
 	}
-	base := os.Getenv("XDG_DATA_HOME")
-	if base == "" {
-		home, _ := os.UserHomeDir()
-		base = filepath.Join(home, ".local", "share")
-	}
-	return filepath.Join(base, "troupe", "msb")
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".troupe", "msb")
 }
+
+// ensureMicroHome makes the folder MicroHome is in, private to the user, before msb is called.
+// A folder that is already there is left as it is: if it is not private, msb says so.
+func ensureMicroHome() error {
+	if os.Getenv("TROUPE_MSB_HOME") != "" {
+		return nil
+	}
+	return os.MkdirAll(filepath.Dir(MicroHome()), 0o700)
+}
+
+// EnsureMicroHome is ensureMicroHome for the one msb call made outside a Runner (the unit's start).
+func EnsureMicroHome() error { return ensureMicroHome() }
 
 // MicroEnv is the environment of every msb call: the caller's, with troupe's MSB_HOME.
 func MicroEnv() []string {

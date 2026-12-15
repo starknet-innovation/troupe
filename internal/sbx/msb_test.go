@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -195,5 +196,25 @@ func TestMicroProgramFallsBackToTheUsersOwnBuild(t *testing.T) {
 	// A unit's PATH has no ~/.local/bin: the user's own build is still found.
 	if !MicroInstalled() || (Runner{Backend: Microsandbox}).Program() != own {
 		t.Fatalf("program %s", (Runner{Backend: Microsandbox}).Program())
+	}
+}
+
+func TestMicroHomeIsAPrivateFolderOfTroupesOwn(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("TROUPE_MSB_HOME", "")
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "shared-data"))
+	if got := MicroHome(); got != filepath.Join(home, ".troupe", "msb") {
+		t.Fatalf("home %s", got)
+	}
+	// A call makes the folder msb's state goes in, private, whatever the umask.
+	old := syscall.Umask(0o002)
+	defer syscall.Umask(old)
+	if _, err := fakeMsb(t, `echo "$MSB_HOME"`).MicroCall(context.Background(), Call{Args: []string{"ls"}}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(home, ".troupe"))
+	if err != nil || info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("folder %v %v", info, err)
 	}
 }

@@ -300,7 +300,7 @@ What differs from a Docker Sandbox agent:
 
 - **The VM.** troupe builds the VM's image with Docker from the pinned kit (adding systemd and
   the agent's seeds), hands it to `msb` and keeps no copy in Docker. `msb`'s state (the VM's
-  disks, the image) lives in `~/.local/share/troupe/msb`, apart from any `msb` you use yourself.
+  disks, the image) lives in `~/.troupe/msb` (a private folder of troupe's own: `msb` refuses one under a folder another account could write to, as `~/.local` often is), apart from any `msb` you use yourself.
 - **The gateway.** The VM runs systemd, and the gateway is a service of it. The host unit is
   `hermes-vm@NAME.service`: it starts the VM (`troupe vm start`) and stops it (`troupe vm stop`,
   which stops the gateway first). The VM needs no daemon and no holder: it is one process,

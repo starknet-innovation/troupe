@@ -354,6 +354,9 @@ func (a *Agent) microGatewayStart(ctx context.Context) error {
 func VMStart(ctx context.Context, runner sbx.Runner, name string, keys []string) error {
 	ctx, cancel := context.WithTimeout(ctx, 150*time.Second)
 	defer cancel()
+	if err := sbx.EnsureMicroHome(); err != nil {
+		return err
+	}
 	cmd := exec.CommandContext(ctx, runner.Program(), "start", name)
 	cmd.Env = sbx.MicroKeyEnv(keys)
 	// msb's own words go to the unit's journal, capped and escaped: they name the failure and

@@ -125,6 +125,10 @@ func (r Runner) execute(ctx context.Context, log *os.File, call Call) ([]byte, e
 	program := r.Program()
 	if r.Micro() {
 		fmt.Fprintf(log, "$ msb %q\n", call.Args)
+		if err := ensureMicroHome(); err != nil {
+			fmt.Fprintf(log, "not run: %v\n", err)
+			return nil, err
+		}
 	}
 	logw := LogWriter(log)
 	timeout := call.Timeout
