@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -62,13 +63,41 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY troupe-vm/hermes-gateway.service /etc/systemd/system/hermes-gateway.service
 COPY troupe-vm/containerd.toml /etc/containerd/config.toml
+COPY --chmod=644 troupe-vm/gitconfig /etc/troupe/gitconfig
 # Hermes backs its config up each time the kit's build changes it (a plugin install). Those are
 # the build's, not an agent's: the fresh checks allow no backup but the seeded config's.
 RUN systemctl mask systemd-networkd-wait-online.service getty@tty1.service \
- && rm -rf /home/agent/.hermes/backups
+ && rm -rf /home/agent/.hermes/backups \
+ && printf '[include]\n\tpath = /etc/troupe/gitconfig\n' >> /etc/gitconfig
 COPY --from=seeds /out/ /
 USER agent
 `
+
+var gitHost = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`)
+
+// gitVariable is the variable of the native service whose key Git sends too.
+const gitVariable = "GH_TOKEN"
+
+// microGitConfig is the VM's system Git configuration: for each host of the service whose key
+// Git uses, a credential helper that answers with the placeholder. Docker Sandbox adds a
+// host's key to a request that carries none; msb only swaps a placeholder the request holds,
+// so Git, which sends nothing unasked, must send it. Empty for a kit with no such service.
+func (r *recreation) microGitConfig() string {
+	var conf strings.Builder
+	for _, svc := range r.o.Secrets.Services {
+		if svc.Placeholder || svc.Variable() != gitVariable {
+			continue
+		}
+		for _, host := range svc.Hosts {
+			if !gitHost.MatchString(host) {
+				continue // a pattern, not one host: Git has no section for it
+			}
+			fmt.Fprintf(&conf, "[credential \"https://%s\"]\n\thelper = \"!f() { echo username=x-access-token; echo password=%s; }; f\"\n",
+				host, nativePlaceholder)
+		}
+	}
+	return conf.String()
+}
 
 // guestUnit is the gateway's service in the VM. It takes the placeholders and the image's own
 // settings from the VM's environment (PassEnvironment), never a key: keys stay on the host.
@@ -155,6 +184,7 @@ func (r *recreation) microBuild(ctx context.Context, step string) error {
 		"Dockerfile":                       fmt.Sprintf(microDockerfile, k.Reference),
 		"troupe-vm/hermes-gateway.service": fmt.Sprintf(guestUnit, strings.Join(names, " ")),
 		"troupe-vm/containerd.toml":        containerdConfig,
+		"troupe-vm/gitconfig":              r.microGitConfig(),
 	}
 	for name, text := range files {
 		path := filepath.Join(work, name)

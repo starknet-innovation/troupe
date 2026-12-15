@@ -79,3 +79,21 @@ func TestGuestUnitPassesNamesAndNeverValues(t *testing.T) {
 		t.Fatal("the VM image keeps the kit build's backups or ends as root")
 	}
 }
+
+func TestGitSendsThePlaceholderOnlyToTheGitServicesHosts(t *testing.T) {
+	r := microRecreation(20)
+	if got := r.microGitConfig(); got != "" {
+		t.Fatalf("a kit with no Git service got a credential helper:\n%s", got)
+	}
+	r.o.Secrets.Services = append(r.o.Secrets.Services,
+		secret.Service{Name: "forge", Env: "GH_TOKEN", Hosts: []string{"api.forge.example", "forge.example", "*.forge.example"}})
+	want := "[credential \"https://api.forge.example\"]\n\thelper = \"!f() { echo username=x-access-token; echo password=proxy-managed; }; f\"\n" +
+		"[credential \"https://forge.example\"]\n\thelper = \"!f() { echo username=x-access-token; echo password=proxy-managed; }; f\"\n"
+	if got := r.microGitConfig(); got != want {
+		t.Fatalf("git configuration:\n%s", got)
+	}
+	if !strings.Contains(microDockerfile, "COPY --chmod=644 troupe-vm/gitconfig /etc/troupe/gitconfig") ||
+		!strings.Contains(microDockerfile, `path = /etc/troupe/gitconfig\n' >> /etc/gitconfig`) {
+		t.Fatal("the image does not include the agent-readable Git configuration")
+	}
+}
