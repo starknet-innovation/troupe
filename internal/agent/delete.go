@@ -42,7 +42,10 @@ func (a *Agent) Delete(ctx context.Context, folder string) error {
 		return Failure{"delete", "inventory_unreadable"}
 	}
 	if _, exists := records[a.Name]; exists {
-		image := a.image(ctx, a.Name)
+		image := ""
+		if !a.Runner.Micro() {
+			image = a.image(ctx, a.Name)
+		}
 		// No drain: whatever the agent is doing is deleted with it. Its gateway unit is stopped
 		// first, so systemd does not restart it while the VM goes.
 		if err := a.systemctl("disable", "--now", a.Unit()); err != nil {
@@ -65,9 +68,15 @@ func (a *Agent) Delete(ctx context.Context, folder string) error {
 				return err
 			}
 		}
-		a.removeImage(ctx, "delete", image)
+		if !a.Runner.Micro() {
+			a.removeImage(ctx, "delete", image)
+		}
 	}
-	a.removeSources(ctx)
+	if a.Runner.Micro() {
+		a.microRemoveImage(ctx)
+	} else {
+		a.removeSources(ctx)
+	}
 	// The gateway unit is a template instance: disabling it leaves nothing of it behind.
 	if err := a.systemctl("disable", a.Unit()); err != nil {
 		return Failure{"delete", "gateway_disable_failed"}

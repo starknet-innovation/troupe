@@ -84,7 +84,7 @@ main() {
     return 0
   fi
   changed=""
-  for unit in sbx-daemon.service hermes-gateway@.service; do
+  for unit in sbx-daemon.service hermes-gateway@.service hermes-vm@.service; do
     "$target" units render "$unit" > "$work/$unit"
     cmp -s "$work/$unit" "$unit_dir/$unit" || changed="$changed $unit"
   done

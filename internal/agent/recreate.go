@@ -703,7 +703,7 @@ func (r *recreation) waitGone(ctx context.Context, absent bool) error {
 	for {
 		records, err := r.Runner.Inventory(ctx)
 		_, listed := records[r.Name]
-		if err == nil && (!absent || !listed) && (absent || records[r.Name].Status != "running") && guard.VMGone(r.Paths, r.Name) {
+		if err == nil && (!absent || !listed) && (absent || records[r.Name].Status != "running") && r.vmGone(r.Name) {
 			return nil
 		}
 		if time.Now().After(deadline) {
@@ -742,7 +742,7 @@ func (r *recreation) create(ctx context.Context) error {
 	if err != nil {
 		return Failure{"creation", "inventory_unreadable"}
 	}
-	if _, exists := records[r.Name]; exists || !guard.VMGone(r.Paths, r.Name) {
+	if _, exists := records[r.Name]; exists || !r.vmGone(r.Name) {
 		return Failure{"creation", "unexpected_sandbox"}
 	}
 	return r.provision(ctx, "creation")
@@ -757,6 +757,9 @@ func (r *recreation) provision(ctx context.Context, step string) error {
 	// A published kit arrives built (sbx downloads it unless its store already holds that
 	// version); only the agent's own small layer (its settings) is built here before sbx
 	// assembles the VM. A local kit is built from its source.
+	if r.Runner.Micro() {
+		return r.provisionMicro(ctx, step)
+	}
 	creating := "Building the image and creating the new VM from the kits"
 	if r.o.Kit.Reference != "" {
 		creating = "Getting the published kit, adding " + r.Printer.Agent + "'s settings and creating the new VM"
@@ -800,6 +803,11 @@ func (r *recreation) provision(ctx context.Context, step string) error {
 // hold keeps the new VM running until its gateway starts: Docker Sandbox stops a VM nothing
 // is attached to.
 func (r *recreation) hold(ctx context.Context) error {
+	// microsandbox keeps a VM running with nothing attached: instead of a holder, its host unit
+	// takes the VM over, here, where a resumed run passes too.
+	if r.Runner.Micro() {
+		return r.adoptMicro(ctx)
+	}
 	if guard.Suspended(r.Paths, r.Name) {
 		return Failure{"creation", "suspended_by_a_phase_record"}
 	}
@@ -909,6 +917,12 @@ func (r *recreation) initialize(ctx context.Context) error {
 		if err := r.systemctl("start", r.Unit()); err != nil {
 			return Failure{"start", "gateway_start_failed"}
 		}
+		// A microsandbox agent's unit runs the VM; the gateway is a service inside it.
+		if r.Runner.Micro() {
+			if err := r.microGatewayStart(ctx); err != nil {
+				return Failure{"start", "gateway_start_failed"}
+			}
+		}
 		if err := r.ready(ctx, cutover.NewID); err != nil {
 			return err
 		}
@@ -928,8 +942,12 @@ func (r *recreation) releaseHolder() {
 // fresh proves the new VM holds nothing from before and matches its declarations and seeds.
 func (r *recreation) fresh(ctx context.Context) error {
 	k := r.o.Kit
-	request, _ := json.Marshal(map[string]any{"cpus": k.CPUs, "memory_gib": k.MemoryGiB, "config_sha256": k.ConfigSHA,
-		"root_gib": k.RootGiB, "docker_gib": k.DockerGiB})
+	declared := map[string]any{"cpus": k.CPUs, "memory_gib": k.MemoryGiB, "config_sha256": k.ConfigSHA,
+		"root_gib": k.RootGiB, "docker_gib": k.DockerGiB}
+	if r.Runner.Micro() {
+		declared["runtime_mounts"] = []string{microRuntime}
+	}
+	request, _ := json.Marshal(declared)
 	out, err := guest.RunRequest(ctx, r.Runner, 5*time.Minute, r.Name, request, "fresh")
 	if ctx.Err() != nil {
 		return ErrInterrupted
@@ -1048,11 +1066,22 @@ func (r *recreation) resumeActivation(ctx context.Context) error {
 	// Enabled again too, as the first attempt did: an operator's troupe stop in between
 	// disabled it, and the finished agent must start at boot.
 	return r.step(ctx, "start", func(ctx context.Context) error {
+		// An interrupted first start may have left the VM outside its unit.
+		if r.Runner.Micro() {
+			if err := r.adoptMicro(ctx); err != nil {
+				return err
+			}
+		}
 		if err := r.systemctl("enable", r.Unit()); err != nil {
 			return Failure{"start", "gateway_enable_failed"}
 		}
 		if err := r.systemctl("start", r.Unit()); err != nil {
 			return Failure{"start", "gateway_start_failed"}
+		}
+		if r.Runner.Micro() {
+			if err := r.microGatewayStart(ctx); err != nil {
+				return Failure{"start", "gateway_start_failed"}
+			}
 		}
 		return r.ready(ctx, cutover.NewID)
 	})

@@ -77,7 +77,12 @@ func lifecycleAgent(e env, command, name string, registered bool) (*agent.Agent,
 		Terminal: os.Stdin,
 		Timing:   agent.DefaultTiming(),
 	}
-	a.Runner = sbx.Runner{Paths: a.Paths, Log: agent.LogFile(name, command+".log")}
+	a.Runner = sbx.Runner{Paths: a.Paths, Log: agent.LogFile(name, command+".log"), Backend: agentBackend(e, name)}
+	// The microsandbox backend is experimental: what it does not do yet is refused here, before
+	// anything runs, never tried on a VM Docker Sandbox does not have.
+	if a.Runner.Micro() && !microCommands[command] {
+		return nil, fmt.Errorf("%s runs on microsandbox, where troupe %s is not supported yet", name, command)
+	}
 	if registered {
 		reg, _, err := e.registry()
 		if err != nil {
@@ -99,6 +104,10 @@ func lifecycleAgent(e env, command, name string, registered bool) (*agent.Agent,
 	}
 	return a, nil
 }
+
+// microCommands are the commands that work on a microsandbox agent.
+var microCommands = map[string]bool{"create": true, "start": true, "stop": true, "chat": true, "drain": true,
+	"delete": true, "vm": true}
 
 func startCommand(e env, args []string) int {
 	force := false
@@ -178,6 +187,61 @@ func drainCommand(e env, args []string) int {
 		return 1
 	}
 	return a.Report(err)
+}
+
+var vmHelp = help.Render(help.Command{
+	Summary: "Start or stop a microsandbox agent's VM (its unit's ExecStart and ExecStop).",
+	Usage:   []string{"vm start AGENT", "vm stop AGENT"},
+	Commands: []help.Row{
+		{Name: "start AGENT", Desc: "Read the agent's keys and start its VM with them."},
+		{Name: "stop AGENT", Desc: "Stop the gateway in the VM, then shut the VM down."},
+	},
+	Args:  []help.Arg{{Name: "AGENT", Desc: "The agent whose VM starts or stops."}},
+	Notes: []string{"systemd runs these as the host user; use troupe start and troupe stop yourself."},
+})
+
+// vmCommand is a microsandbox agent's unit: it takes no lock and no sudo, as systemd runs it.
+func vmCommand(e env, args []string) int {
+	if helpRequested(args) {
+		fmt.Fprint(e.out, vmHelp)
+		return 0
+	}
+	if len(args) == 0 || (args[0] != "start" && args[0] != "stop") {
+		return usageError(e, vmHelp, "vm needs the start or stop subcommand")
+	}
+	rest, code, ok := subcommand(e, "vm "+args[0], vmHelp, args[1:], nil)
+	if !ok {
+		return code
+	}
+	if len(rest) != 1 {
+		return usageError(e, vmHelp, "vm %s: name one agent", args[0])
+	}
+	a, err := lifecycleAgent(e, "vm", rest[0], true)
+	if err != nil {
+		return fail(e, err)
+	}
+	if !a.Runner.Micro() {
+		return fail(e, fmt.Errorf("%s is not a microsandbox agent", rest[0]))
+	}
+	if args[0] == "stop" {
+		return a.Report(a.VMStop(e.ctx))
+	}
+	// msb first: a unit that cannot find it must not read the keys at every retry.
+	if !sbx.MicroInstalled() {
+		return fail(e, errors.New("msb is not on PATH or in ~/.local/bin"))
+	}
+	store, err := agentStore(e, rest[0], a)
+	if err != nil {
+		return fail(e, err)
+	}
+	keys, err := store.Environ(e.ctx)
+	if err != nil {
+		return a.Report(agent.Failure{Step: "vm_start", Class: "secret_" + err.Error()})
+	}
+	if err := agent.VMStart(e.ctx, a.Runner, rest[0], keys); err != nil {
+		return fail(e, err)
+	}
+	return 0
 }
 
 func gatewayCommand(e env, args []string) int {

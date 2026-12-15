@@ -268,6 +268,13 @@ answers, files, logs, names. troupe holds these lines:
 - `troupe chat` is the one exception to escaping: it is the operator's own session with the
   agent, like `sbx exec -it`, so the chat's bytes reach the terminal raw. It runs only for an
   agent that is already running.
+- On the microsandbox backend an agent's keys are in the memory and the environment of its
+  VM's host process (`msb`), which runs as the host user, for as long as the VM runs. At each
+  start `msb` also writes them to a temporary file it has already unlinked; troupe points that
+  at `/dev/shm`, so it is in memory and never on a disk. They are in no file under `msb`'s
+  state. Hosts a key is not for are checked by the name in the TLS handshake
+  only: their requests are not decrypted, so a placeholder sent to one of them is not
+  noticed. The placeholder is never the key.
 - A published kit is the publisher's, trusted because the operator chose the
   registry: troupe lists no types of its own, so the `registry` setting is the one gate on what
   `create` can make, and whoever can push to it decides what an agent's keys reach. Its files
@@ -278,6 +285,40 @@ answers, files, logs, names. troupe holds these lines:
   --help` reads from the registry is shown and never acted on: `create` reads the label again
   from the image it pinned and pulled. An agent is pinned to the version it was created from
   until you run `troupe upgrade`.
+
+## The microsandbox backend (experimental)
+
+`troupe create TYPE --name NAME --backend microsandbox` runs the new agent's VM with
+[microsandbox](https://github.com/superradcompany/microsandbox) (`msb`) instead of Docker
+Sandbox. The backend is recorded with the agent and cannot be changed later. It is experimental:
+`create`, `start`, `stop`, `chat`, `drain` and `delete` work on such an agent; `reset`, `resize`,
+`upgrade`, `restart`, `reseed` and `secret` are refused on it for now. It needs a published kit
+whose native services are ones troupe knows the variable of (`venice`, `github`). Docker Sandbox
+must still be installed and healthy: the machine's checks and its budget read it.
+
+What differs from a Docker Sandbox agent:
+
+- **The VM.** troupe builds the VM's image with Docker from the pinned kit (adding systemd and
+  the agent's seeds), hands it to `msb` and keeps no copy in Docker. `msb`'s state (the VM's
+  disks, the image) lives in `~/.local/share/troupe/msb`, apart from any `msb` you use yourself.
+- **The gateway.** The VM runs systemd, and the gateway is a service of it. The host unit is
+  `hermes-vm@NAME.service`: it starts the VM (`troupe vm start`) and stops it (`troupe vm stop`,
+  which stops the gateway first). The VM needs no daemon and no holder: it is one process,
+  and it keeps running with nothing attached.
+- **Keys.** `msb` takes each key from the environment of the command that starts the VM, keeps
+  it in the VM's process and gives the VM a placeholder (`$MSB_VARIABLE`). troupe decrypts the
+  keys only for that command, at every start.
+- **Network.** Only DNS and HTTPS (port 443) to public addresses leave the VM. `msb` decrypts
+  HTTPS only to the hosts a key is for, to put the key in; every other host's TLS passes
+  untouched, so containers and builds inside the VM need no extra certificate. This needs an
+  `msb` whose TLS bypass list takes `*` to mean "every host no secret names"
+  (upstream [issue 2349](https://github.com/superradcompany/microsandbox/issues/2349)). An `msb`
+  without it accepts the `*` and inspects every host instead, so `create` checks from inside
+  the new VM which certificate a host with no key presents, and refuses the VM when it is
+  `msb`'s own.
+
+It needs `msb` on `PATH` or in `~/.local/bin`, and the installer's `hermes-vm@.service` (run the
+installer again after upgrading troupe). `troupe doctor` does not check `msb` yet.
 
 ## Build
 

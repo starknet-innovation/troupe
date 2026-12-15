@@ -1,0 +1,26 @@
+[Unit]
+Description=Hermes agent VM for %i (microsandbox)
+Documentation=https://github.com/starknet-innovation/troupe
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# msb start boots the VM and returns; the VM process it leaves is the unit's main process.
+Type=forking
+User=@USER@
+# A suspended agent (a disposable copy of it exists) is skipped, not failed.
+ExecCondition=@TROUPE@ guard check %i
+
+# The VM's own systemd runs the gateway. Starting gives the VM process the agent's keys in its
+# environment; nothing else holds them.
+ExecStart=@TROUPE@ vm start %i
+# Stops the gateway through the VM's systemd, then shuts the VM down.
+ExecStop=@TROUPE@ vm stop %i
+Restart=always
+RestartSec=5
+TimeoutStartSec=180
+TimeoutStopSec=420
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

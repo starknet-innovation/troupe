@@ -22,6 +22,9 @@ var ErrInventory = errors.New("sandbox inventory unreadable")
 
 // Inventory lists every sandbox by name; a name held by two sandboxes is an error.
 func (r Runner) Inventory(ctx context.Context) (map[string]Record, error) {
+	if r.Micro() {
+		return r.microInventory(ctx)
+	}
 	out, err := r.Output(ctx, Call{Args: []string{"ls", "--json"}, Timeout: 30 * time.Second})
 	if err != nil {
 		return nil, err

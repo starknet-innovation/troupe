@@ -7,6 +7,8 @@ declared disks and mounts (storage.py, also the storage job). Reads request.json
 
     {"cpus": 8, "memory_gib": 12, "config_sha256": "...", "root_gib": 200, "docker_gib": 50}
 
+and, on microsandbox, "runtime_mounts": the VM runtime's own host mounts (storage.py).
+
 Prints {"status": "passed"} or {"status": "failed", "class": ...}.
 """
 import hashlib
@@ -81,7 +83,8 @@ def main(argv):
     request = json.loads((Path(__file__).resolve().parent / 'request.json').read_text())
     try:
         check(request)
-        storage.check(request['root_gib'], request['docker_gib'])
+        storage.check(request['root_gib'], request['docker_gib'],
+                      runtime_mounts=tuple(request.get('runtime_mounts', ())))
     except Failure as error:
         print(json.dumps({"status": "failed", "class": str(error)}))
         return 1

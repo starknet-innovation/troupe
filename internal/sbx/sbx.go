@@ -31,6 +31,10 @@ type Runner struct {
 	// Detached runs sbx in its own process group, so a Ctrl+C at the terminal cannot reach
 	// it: cleanup calls (clearing a drain) must finish even when the operator presses it again.
 	Detached bool
+	// Backend is what runs the VMs: "" for Docker Sandbox, Microsandbox for microsandbox. A
+	// microsandbox runner takes the same calls (msb.go turns the few that apply into msb's),
+	// needs no sandboxd and so runs no probe.
+	Backend string
 }
 
 // Call is one sbx invocation.
@@ -45,6 +49,9 @@ type Call struct {
 	Env []string
 	// Stdout, when set, receives stdout as it streams (an archive), unbuffered and unlogged.
 	Stdout io.Writer
+	// Keys are an agent's keys as VARIABLE=key, for the msb calls that take them from their
+	// environment (create and start); they are never logged.
+	Keys []string
 	// Limit caps stdout in bytes; past it the call is stopped and fails with ErrTooLarge.
 	// Zero means MaxAnswer for a buffered call; a streamed call must set its own.
 	Limit int64
@@ -82,8 +89,16 @@ func (r Runner) Output(ctx context.Context, call Call) ([]byte, error) {
 		return nil, err
 	}
 	defer log.Close()
+	if r.Micro() {
+		args, err := microArgs(call.Args)
+		if err != nil {
+			fmt.Fprintf(log, "$ sbx %q\nnot run: %v\n", call.Args, err)
+			return nil, err
+		}
+		call.Args = args
+		return r.execute(ctx, log, call)
+	}
 	fmt.Fprintf(log, "$ sbx %q\n", call.Args)
-	logw := LogWriter(log)
 	probe := r.Probe
 	if probe == nil {
 		probe = func(ctx context.Context) error { return guard.Probe(ctx, r.Paths) }
@@ -92,7 +107,26 @@ func (r Runner) Output(ctx context.Context, call Call) ([]byte, error) {
 		fmt.Fprintf(log, "not run: sandboxd probe: %v\n", err)
 		return nil, fmt.Errorf("%w: %v", ErrProbe, err)
 	}
+	return r.execute(ctx, log, call)
+}
 
+// rawMicro runs an msb command as given, logged like every other call.
+func (r Runner) rawMicro(ctx context.Context, call Call) ([]byte, error) {
+	log, err := r.openLog()
+	if err != nil {
+		return nil, err
+	}
+	defer log.Close()
+	return r.execute(ctx, log, call)
+}
+
+// execute runs one call of the backend's program under its deadline and output cap.
+func (r Runner) execute(ctx context.Context, log *os.File, call Call) ([]byte, error) {
+	program := r.Program()
+	if r.Micro() {
+		fmt.Fprintf(log, "$ msb %q\n", call.Args)
+	}
+	logw := LogWriter(log)
 	timeout := call.Timeout
 	if timeout == 0 {
 		timeout = 120 * time.Second
@@ -104,16 +138,16 @@ func (r Runner) Output(ctx context.Context, call Call) ([]byte, error) {
 		limit = MaxAnswer
 	}
 	var tooLarge bool
-	binary := r.Binary
-	if binary == "" {
-		binary = "sbx"
-	}
-	cmd := exec.CommandContext(ctx, binary, call.Args...)
+	cmd := exec.CommandContext(ctx, program, call.Args...)
 	// On the deadline ask politely, then kill after ten seconds, as timeout -k 10 did.
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 10 * time.Second
 	cmd.Stdin = call.Stdin
-	if len(call.Env) > 0 {
+	if r.Micro() && call.Keys != nil {
+		cmd.Env = append(MicroKeyEnv(call.Keys), call.Env...)
+	} else if r.Micro() {
+		cmd.Env = append(MicroEnv(), call.Env...)
+	} else if len(call.Env) > 0 {
 		// The call's own DOCKER_SANDBOXES_* settings are the only ones: a value exported in
 		// the operator's shell must not add a disk the declaration does not have.
 		for _, v := range os.Environ() {
@@ -136,7 +170,7 @@ func (r Runner) Output(ctx context.Context, call Call) ([]byte, error) {
 	}
 	cmd.Stdout = &limited{w: sink, left: limit, over: func() { tooLarge = true; cancel() }}
 	cmd.Stderr = logw
-	err = cmd.Run()
+	err := cmd.Run()
 	if tooLarge {
 		fmt.Fprintf(log, "stopped: stdout passed %d bytes\n", limit)
 		return nil, ErrTooLarge
@@ -150,7 +184,11 @@ func (r Runner) Output(ctx context.Context, call Call) ([]byte, error) {
 	}
 	if err != nil {
 		fmt.Fprintf(log, "exit: %v\n", err)
-		return stdout.Bytes(), fmt.Errorf("sbx %s: %w", call.Args[0], err)
+		tool := "sbx"
+		if r.Micro() {
+			tool = "msb"
+		}
+		return stdout.Bytes(), fmt.Errorf("%s %s: %w", tool, call.Args[0], err)
 	}
 	return stdout.Bytes(), nil
 }

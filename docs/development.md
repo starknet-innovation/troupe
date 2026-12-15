@@ -112,3 +112,23 @@ go vet ./... && go test ./...
 go vet -tags dev ./... && go test -tags dev ./...
 python3 -m unittest discover -s guest/tests
 ```
+
+## The microsandbox backend
+
+`internal/sbx` runs both backends: a `Runner` whose `Backend` is `sbx.Microsandbox` turns the
+calls every agent shares (`exec`, `stop`, `rm`, the inventory) into `msb`'s (`msb.go`) and
+refuses the ones only Docker Sandbox has. What only a microsandbox agent does (its VM image,
+`msb create`, the VM's systemd) is in `internal/agent/microsandbox.go`.
+
+One test creates a real VM and takes it through a creation's steps after the keys are stored
+(image, VM, fresh checks, gateway, stop, start). It spends no inference and runs only when asked:
+
+```bash
+TROUPE_MSB_HOME=/some/scratch/folder \
+TROUPE_MSB_LIVE=REGISTRY/TYPE:VERSION TROUPE_MSB_LIVE_KEY=AGENT/SERVICE \
+  go test ./internal/agent/ -run TestMicrosandboxLive -count=1 -timeout 45m
+```
+
+`TROUPE_MSB_LIVE_KEY` names a stored key to inject (its folder under
+`~/.local/state/credentials` and its service); `TROUPE_MSB_HOME` keeps the test out of troupe's
+own microsandbox state.

@@ -13,7 +13,9 @@ import sys
 GIB = 1024 ** 3
 
 
-def check(root_gib, docker_gib, host_workspace=''):
+def check(root_gib, docker_gib, host_workspace='', runtime_mounts=()):
+    """runtime_mounts are the VM runtime's own host mounts (microsandbox's /.msb, which holds
+    the VM's root filesystem and its CA): expected, and never the agent's files."""
     devices = json.loads(subprocess.check_output(
         ["lsblk", "-b", "-d", "-J", "-o", "NAME,SIZE,RO,TYPE"], text=True))["blockdevices"]
     writable = sorted(int(d["size"]) for d in devices
@@ -35,7 +37,7 @@ def check(root_gib, docker_gib, host_workspace=''):
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
         left, right = line.split(" - ", 1)
         target = left.split()[4].replace("\\040", " ")
-        if right.split()[0] == "virtiofs" and Path(target).is_dir():
+        if right.split()[0] == "virtiofs" and Path(target).is_dir() and target not in runtime_mounts:
             host_directories.append(target)
     assert host_directories == ([host_workspace] if host_workspace else []), \
         "step=storage class=unexpected_host_directory_mount"

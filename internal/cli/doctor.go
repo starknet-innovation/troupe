@@ -10,10 +10,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/starknet-innovation/troupe/internal/agent"
 	"github.com/starknet-innovation/troupe/internal/doctor"
 	"github.com/starknet-innovation/troupe/internal/guard"
 	"github.com/starknet-innovation/troupe/internal/help"
 	"github.com/starknet-innovation/troupe/internal/progress"
+	"github.com/starknet-innovation/troupe/internal/sbx"
 )
 
 var doctorHelp = help.Render(help.Command{
@@ -94,6 +96,10 @@ func unitsCurrent() error {
 		return err
 	}
 	for _, name := range names {
+		// The microsandbox unit matters only on a machine that has msb.
+		if name == agent.MicroUnitPrefix+".service" && !sbx.MicroInstalled() {
+			continue
+		}
 		want, err := renderUnit(name)
 		if err != nil {
 			return err

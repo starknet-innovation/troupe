@@ -19,6 +19,7 @@ import (
 	"github.com/starknet-innovation/troupe/internal/help"
 	"github.com/starknet-innovation/troupe/internal/published"
 	"github.com/starknet-innovation/troupe/internal/registry"
+	"github.com/starknet-innovation/troupe/internal/sbx"
 	"github.com/starknet-innovation/troupe/internal/secret"
 )
 
@@ -61,6 +62,7 @@ func renderCreateHelp(typ, summary string, kit *published.Kit, notes []string) s
 		{Name: "soul", Value: "FILE", Desc: "The agent's SOUL.md.", Default: "the kit's, or Hermes's own when the kit has none"},
 		{Name: "avatar", Value: "PATH|URL", Desc: "Profile picture: a PNG or JPEG file, or an https address.", Default: "none"},
 		{Name: "force", Desc: "Create even over the machine's resource budget.", Default: "ask"},
+		{Name: "backend", Value: "sbx|microsandbox", Desc: "What runs the agent's VM; it cannot be changed later.", Default: "sbx"},
 	}
 	c.Notes = append(append([]string{}, notes...),
 		"Asks for sudo first.",
@@ -156,6 +158,7 @@ func createCommand(e env, args []string) int {
 		set.StringVar(&f.avatar, "avatar", "", "")
 		f.sizes.register(set)
 		set.BoolVar(&f.force, "force", false, "")
+		set.StringVar(&f.backend, "backend", "", "")
 	})
 	if !ok {
 		return code
@@ -240,7 +243,9 @@ func runTransaction(e env, command, name string, mode budgetMode, run func(*agen
 	}
 	machine, _ := config.LoadMachine()
 	err = run(a, agent.RecreateOptions{Kit: kit, Secrets: store,
-		Units: func() error { return unitsLoaded(reg.Names) }, CollectorTimer: machine.CollectorTimer})
+		Units: func() error {
+			return unitsLoaded(reg.Names, func(name string) bool { return agentBackend(e, name) == sbx.Microsandbox })
+		}, CollectorTimer: machine.CollectorTimer})
 	var f secret.Failure
 	if errors.As(err, &f) {
 		err = agent.Failure{Step: command, Class: f.Class}
@@ -285,16 +290,58 @@ func agentStore(e env, name string, a *agent.Agent) (*secret.Store, error) {
 		}
 		services = kept
 	}
+	if a.Runner.Micro() {
+		if services, err = microServices(services, base); err != nil {
+			return nil, err
+		}
+	}
 	return &secret.Store{Agent: name, Services: services, Root: secret.DefaultRoot(), Runner: a.Runner,
 		ReadSecret: secret.TerminalReader(e.ctx)}, nil
 }
+
+// nativeVariables are the variables the published kits' native services reach the agent in. A
+// kit's services.json names a native service's hosts but not its variable (for Docker Sandbox
+// the kit's own descriptor does), so the ones the published kits use are named here. A kit with
+// another native service cannot run on microsandbox until its services.json can name one.
+var nativeVariables = map[string]string{"venice": "VENICE_API_KEY", "github": "GH_TOKEN"}
+
+// microServices gives every service what microsandbox needs to inject its key: the variable
+// that holds the placeholder and the hosts the key may go to. A native service's come from
+// the kit's services.json; a placeholder service keeps its own, with microsandbox's
+// placeholder ($MSB_VARIABLE) in place of the kit's.
+func microServices(services []secret.Service, base string) ([]secret.Service, error) {
+	declared, err := secret.KitServices(base)
+	if err != nil {
+		return nil, err
+	}
+	kit := map[string]secret.KitService{}
+	for _, s := range declared {
+		kit[s.Name] = s
+	}
+	for i, svc := range services {
+		if svc.Placeholder {
+			services[i].Value = "$MSB_" + svc.Env
+			continue
+		}
+		k, ok := kit[svc.Name]
+		variable := nativeVariables[svc.Name]
+		if !ok || variable == "" || len(k.Domains) == 0 {
+			return nil, fmt.Errorf("the kit does not say which variable and hosts the %s key is for, so microsandbox cannot inject it", svc.Name)
+		}
+		services[i].Env, services[i].Hosts = variable, k.Domains
+	}
+	return services, nil
+}
+
+// vmUnit is where a microsandbox agent's unit template must be installed.
+var vmUnit = "/etc/systemd/system/" + agent.MicroUnitPrefix + ".service"
 
 // gatewayUnit is where the gateway template must be installed.
 var gatewayUnit = "/etc/systemd/system/hermes-gateway@.service"
 
 // unitsLoaded fails unless the installed gateway template is exactly troupe's render and every
 // agent's gateway unit has loaded troupe's start guard.
-func unitsLoaded(names func() ([]string, error)) error {
+func unitsLoaded(names func() ([]string, error), micro func(name string) bool) error {
 	want, err := renderUnit("hermes-gateway@.service")
 	if err != nil {
 		return err
@@ -311,8 +358,25 @@ func unitsLoaded(names func() ([]string, error)) error {
 	if err != nil {
 		return err
 	}
+	microChecked := false
 	for _, name := range agents {
-		out, err := exec.Command("systemctl", "show", "hermes-gateway@"+name+".service", "-p", "ExecCondition", "--value").Output()
+		unit := "hermes-gateway@" + name + ".service"
+		if micro(name) {
+			unit = agent.MicroUnitPrefix + name + ".service"
+			// The microsandbox template is checked only on a machine that has such an agent.
+			if !microChecked {
+				want, err := renderUnit(agent.MicroUnitPrefix + ".service")
+				if err != nil {
+					return err
+				}
+				installed, err := os.ReadFile(vmUnit)
+				if err != nil || string(installed) != want {
+					return fmt.Errorf("%s differs from this troupe's: run the installer again", vmUnit)
+				}
+				microChecked = true
+			}
+		}
+		out, err := exec.Command("systemctl", "show", unit, "-p", "ExecCondition", "--value").Output()
 		if err != nil || !strings.Contains(string(out), " guard check ") || !strings.Contains(string(out), resolved(self)) {
 			return fmt.Errorf("the start guard is not loaded for %s; run sudo systemctl daemon-reload", name)
 		}

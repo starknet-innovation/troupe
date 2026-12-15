@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/starknet-innovation/troupe/internal/agent"
 	"github.com/starknet-innovation/troupe/internal/budget"
@@ -27,9 +28,30 @@ var unitUp = agent.UnitUp
 // running while its VM runs or its gateway unit is up (it boots the VM again within seconds). A
 // running sandbox whose size cannot be read is refused: the budget never counts it as nothing.
 func sandboxes(e env, runner sbx.Runner) ([]budget.Sandbox, error) {
-	records, err := runner.Inventory(e.ctx)
+	// Both backends' VMs share this machine: Docker Sandbox's, and microsandbox's when msb is
+	// installed, whichever of the two the caller's runner drives.
+	docker := runner
+	docker.Backend = ""
+	records, err := docker.Inventory(e.ctx)
 	if err != nil {
 		return nil, err
+	}
+	// microsandbox is asked only where troupe has ever kept a VM with it (its state folder
+	// exists), so a machine without such agents never runs msb; a runner on a test's fake
+	// binary speaks for one backend only.
+	if _, err := os.Stat(sbx.MicroHome()); runner.Micro() || (err == nil && runner.Binary == "" && sbx.MicroInstalled()) {
+		micro := runner
+		micro.Backend = sbx.Microsandbox
+		more, err := micro.Inventory(e.ctx)
+		if err != nil {
+			return nil, err
+		}
+		for name, record := range more {
+			if _, taken := records[name]; taken {
+				return nil, fmt.Errorf("both Docker Sandbox and microsandbox have a sandbox named %s", name)
+			}
+			records[name] = record
+		}
 	}
 	var found []budget.Sandbox
 	for name, r := range records {

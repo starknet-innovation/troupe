@@ -569,3 +569,49 @@ func TestAnUnknownTierIsRefused(t *testing.T) {
 		t.Fatalf("a linked marker: %v", err)
 	}
 }
+
+func TestEnvironReadsEachKeyForItsVariableAndRefusesWhatItCannot(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "ada"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetTier(root, "ada", File); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, key string) {
+		if err := os.WriteFile(filepath.Join(root, "ada", name+".key"), []byte(key), 0o400); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("provider", "k-one\n")
+	write("chat", "k-two")
+	store := &Store{Agent: "ada", Root: root, Services: []Service{
+		{Name: "provider", Env: "PROVIDER_API_KEY"}, {Name: "chat", Placeholder: true, Env: "CHAT_TOKEN"}}}
+	env, err := store.Environ(context.Background())
+	if err != nil || len(env) != 2 || env[0] != "PROVIDER_API_KEY=k-one" || env[1] != "CHAT_TOKEN=k-two" {
+		t.Fatalf("%d entries, err %v", len(env), err)
+	}
+	// A service with no variable, an empty key and a key of two lines are refused by name,
+	// never passed on.
+	for _, c := range []struct {
+		want   string
+		change func()
+	}{
+		{"provider_has_no_variable", func() { store.Services[0].Env = "" }},
+		{"chat_does_not_decrypt", func() {
+			store.Services[0].Env = "PROVIDER_API_KEY"
+			os.Chmod(filepath.Join(root, "ada", "chat.key"), 0o600)
+			write("chat", "")
+		}},
+		{"provider_does_not_decrypt", func() {
+			write("chat", "k-two")
+			os.Chmod(filepath.Join(root, "ada", "provider.key"), 0o600)
+			write("provider", "a\nb\n")
+		}},
+	} {
+		c.change()
+		if _, err := store.Environ(context.Background()); err == nil || err.Error() != c.want {
+			t.Errorf("want %s, got %v", c.want, err)
+		}
+	}
+}

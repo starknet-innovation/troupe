@@ -84,6 +84,7 @@ var commandList = sorted(append([]entry{
 	{"drain", "let an agent finish its current work before a stop (called by stop)", drainCommand, true},
 	{"gateway", "stop an agent's gateway inside its VM (the gateway unit's ExecStop)", gatewayCommand, true},
 	{"guard", "probe sandboxd before using sbx", guardCommand, false},
+	{"vm", "start or stop a microsandbox agent's VM (its unit's ExecStart and ExecStop)", vmCommand, true},
 	{"reset", "factory reset: start an agent fresh from its kit, keeping it and its keys", resetCommand, false},
 	{"resize", "change an agent's CPUs, memory or disk, keeping everything it has", resizeCommand, false},
 	{"restart", "restart an agent gracefully and wait until it is back", restartCommand, false},

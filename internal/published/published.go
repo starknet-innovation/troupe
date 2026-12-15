@@ -441,6 +441,9 @@ type Agent struct {
 	// Avatar is the agent's profile picture and its extension (png or jpg); empty means none.
 	Avatar    []byte
 	AvatarExt string
+	// Backend is what runs the agent's VM: "" for Docker Sandbox, sbx.Microsandbox for
+	// microsandbox. It is recorded in source.json and never changes.
+	Backend string
 }
 
 // The build frontends every published agent's mixin uses, as the kits do.
@@ -491,6 +494,14 @@ func Write(data string, a Agent) (string, error) {
 		"services": services}, "", "  ")
 	if err != nil {
 		return "", err
+	}
+	if a.Backend != "" {
+		source, err = json.MarshalIndent(map[string]any{"reference": a.Image.Reference, "type": a.Image.Type,
+			"version": a.Image.Version, "created_at": a.Created.UTC().Format(time.RFC3339), "display_name": a.DisplayName,
+			"services": services, "backend": a.Backend}, "", "  ")
+		if err != nil {
+			return "", err
+		}
 	}
 	files := map[string]string{
 		"sbxenv.yaml": env.String(),

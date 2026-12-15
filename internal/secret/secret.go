@@ -411,6 +411,36 @@ func (s *Store) decrypts(svc Service, path string) bool {
 	return cmd.Run() == nil // stdout is discarded: the secret never reaches a buffer here
 }
 
+// Environ reads every service's key as "VARIABLE=key", for the environment of the one msb
+// call that starts a microsandbox agent's VM: msb takes each secret's value from there, keeps
+// it in the VM process and shows the VM a placeholder. The caller passes it on and keeps no
+// copy. Every service must name its variable.
+func (s *Store) Environ(ctx context.Context) ([]string, error) {
+	var env []string
+	for _, svc := range s.Services {
+		if !envName.MatchString(svc.Env) {
+			return nil, Failure{svc.Name + "_has_no_variable"}
+		}
+		path := s.File(svc)
+		var key []byte
+		var err error
+		if s.tier() == File {
+			key, err = os.ReadFile(path)
+		} else {
+			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			key, err = exec.CommandContext(ctx, "systemd-creds", "--user", "--no-ask-password", "--name="+s.Name(svc), "decrypt", path, "-").Output()
+			cancel()
+		}
+		value := strings.TrimRight(string(key), "\r\n")
+		clear(key)
+		if err != nil || value == "" || strings.ContainsAny(value, "\x00\r\n") {
+			return nil, Failure{svc.Name + "_does_not_decrypt"}
+		}
+		env = append(env, svc.Env+"="+value)
+	}
+	return env, nil
+}
+
 // Failure is a refusal with a short class; it never carries a secret.
 type Failure struct{ Class string }
 
@@ -698,6 +728,10 @@ func (s *Store) Sources() error {
 // NoGlobals fails when sandboxd holds a global service or custom record: every key must be
 // scoped to one sandbox, so no other sandbox can use it.
 func (s *Store) NoGlobals(ctx context.Context) error {
+	// microsandbox has no shared secret records: a VM's secrets are its own configuration.
+	if s.Runner.Micro() {
+		return nil
+	}
 	out, err := s.Runner.Output(ctx, sbx.Call{Args: []string{"secret", "ls", "--global", "--json"},
 		Timeout: 60 * time.Second, Private: true})
 	if err != nil {
@@ -723,6 +757,11 @@ func (s *Store) NoGlobals(ctx context.Context) error {
 // own record. The caller has just proven the sandbox, so it reads the records once before
 // (no foreign record may be overwritten) and once after, not once per service.
 func (s *Store) WireNew(ctx context.Context) error {
+	// A microsandbox VM is created with its secrets (their variables and hosts); there is no
+	// record to wire afterwards.
+	if s.Runner.Micro() {
+		return nil
+	}
 	before, err := s.records(ctx)
 	if err != nil {
 		return Failure{"sandbox_secret_listing_unreadable"}

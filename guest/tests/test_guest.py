@@ -902,3 +902,32 @@ class SelfTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class IssuerTest(unittest.TestCase):
+    def setUp(self):
+        import importlib
+        self.issuer = importlib.import_module('issuer')
+
+    def test_reports_the_issuing_organization(self):
+        class Tls:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def getpeercert(self):
+                return {"issuer": ((("countryName", "US"),), (("organizationName", "Example Trust"),))}
+
+        class Context:
+            def wrap_socket(self, raw, server_hostname):
+                assert server_hostname == "registry.example"
+                return Tls()
+
+        class Raw:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        found = self.issuer.organization("registry.example", connect=lambda address, timeout: Raw(), context=Context())
+        self.assertEqual(found, "Example Trust")
+
+    def test_refuses_anything_but_one_host_name(self):
+        for argv in ([], ["a", "b"], ["host;rm"], ["-x"], ["Host.Example"]):
+            self.assertEqual(self.issuer.main(argv), 2)

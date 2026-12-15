@@ -32,6 +32,13 @@ func (a *Agent) Start(ctx context.Context) error {
 	if err := a.systemctl("enable", "--now", a.Unit()); err != nil {
 		return Failure{"start", "gateway_start_failed"}
 	}
+	// A microsandbox agent's unit runs the VM, whose own systemd starts the enabled gateway;
+	// enabling it again covers a VM whose first start never finished.
+	if a.Runner.Micro() {
+		if err := a.microGatewayStart(ctx); err != nil {
+			return Failure{"start", "gateway_start_failed"}
+		}
+	}
 	waiting := "Waiting for the gateway"
 	if a.Slack {
 		waiting = "Waiting for the gateway and Slack"
@@ -232,13 +239,13 @@ func (a *Agent) Chat(ctx context.Context, stdin, stdout, stderr *os.File) error 
 	if records[a.Name].Status != "running" || !unitUp(a.Name) {
 		return Failure{"chat", "not_running; start it first: troupe start " + a.Name}
 	}
-	binary := a.Runner.Binary
-	if binary == "" {
-		binary = "sbx"
-	}
 	// No context: the operator's Ctrl+C belongs to the chat (the terminal is raw), and troupe
 	// waits for the chat to end however it ends.
-	cmd := exec.Command(binary, "exec", "-it", "-w", "/home/agent/workspace", a.Name, "/home/agent/.local/bin/hermes", "--tui")
+	cmd := exec.Command(a.Runner.Program(), "exec", "-it", "-w", "/home/agent/workspace", a.Name, "/home/agent/.local/bin/hermes", "--tui")
+	if a.Runner.Micro() {
+		cmd = exec.Command(a.Runner.Program(), sbx.MicroExec(a.Name, "/home/agent/workspace", "", true, "/home/agent/.local/bin/hermes", "--tui")...)
+		cmd.Env = sbx.MicroEnv()
+	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 	if err := cmd.Run(); err != nil {
 		return Failure{"chat", "chat_ended_with_an_error"}

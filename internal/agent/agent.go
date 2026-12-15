@@ -54,6 +54,10 @@ func (a *Agent) probe(ctx context.Context) error {
 	if a.Probe != nil {
 		return a.Probe(ctx)
 	}
+	// microsandbox has no daemon to probe: each VM is its own process.
+	if a.Runner.Micro() {
+		return nil
+	}
 	return guard.Probe(ctx, a.Paths)
 }
 
@@ -114,7 +118,20 @@ func Plain(word any) string {
 }
 
 // Unit is the agent's gateway unit.
-func (a *Agent) Unit() string { return "hermes-gateway@" + a.Name + ".service" }
+func (a *Agent) Unit() string {
+	if a.Runner.Micro() {
+		return MicroUnitPrefix + a.Name + ".service"
+	}
+	return "hermes-gateway@" + a.Name + ".service"
+}
+
+// vmGone reports that no VM process of name is left on the host.
+func (a *Agent) vmGone(name string) bool {
+	if a.Runner.Micro() {
+		return sbx.MicroGone(name)
+	}
+	return guard.VMGone(a.Paths, name)
+}
 
 // LogFile is a private file under troupe's state folder for this agent.
 func LogFile(name, file string) string {
@@ -233,9 +250,15 @@ func (a *Agent) active() bool {
 func UnitUp(name string) bool { return unitUp(name) }
 
 func unitUp(name string) bool {
-	out, _ := exec.Command("systemctl", "is-active", "hermes-gateway@"+name+".service").Output()
-	state := strings.TrimSpace(string(out))
-	return state == "active" || state == "activating" || state == "reloading"
+	// An agent has one of the two units, by its backend; the other's instance is never loaded.
+	for _, unit := range []string{"hermes-gateway@" + name + ".service", MicroUnitPrefix + name + ".service"} {
+		out, _ := exec.Command("systemctl", "is-active", unit).Output()
+		state := strings.TrimSpace(string(out))
+		if state == "active" || state == "activating" || state == "reloading" {
+			return true
+		}
+	}
+	return false
 }
 
 // vmStopped: the sandbox is absent or stopped, and no VM process is left. No guest exec.
@@ -245,7 +268,7 @@ func (a *Agent) vmStopped(ctx context.Context) bool {
 		return false
 	}
 	record, exists := records[a.Name]
-	return (!exists || record.Status == "stopped") && guard.VMGone(a.Paths, a.Name)
+	return (!exists || record.Status == "stopped") && a.vmGone(a.Name)
 }
 
 // call runs a guest job and decodes its last output line as JSON. The result is nil when that

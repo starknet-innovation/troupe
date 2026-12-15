@@ -35,6 +35,8 @@ type createFlags struct {
 	name, soul, avatar string
 	sizes              sizeFlags
 	force              bool
+	// backend is what runs the VM: "sbx" (Docker Sandbox, the default) or "microsandbox".
+	backend string
 }
 
 // createPublished creates a new agent from the latest published TYPE kit: it pins that version,
@@ -53,6 +55,10 @@ func createPublished(e env, typ string, f createFlags) int {
 	}
 	if reservedName(name) {
 		return usageError(e, createHelp, "create: %s is a name troupe reserves", name)
+	}
+	backend, err := createBackend(f.backend)
+	if err != nil {
+		return usageError(e, createHelp, "create: %v", err)
 	}
 	machine, err := config.LoadMachine()
 	if err != nil {
@@ -100,6 +106,9 @@ func createPublished(e env, typ string, f createFlags) int {
 		if f.soul != "" || f.avatar != "" || f.sizes.given() {
 			return report("create", errors.New("a resumed creation keeps the sizes, SOUL and picture it began with; run it again without them"))
 		}
+		if f.backend != "" && backend != source.Backend {
+			return report("create", errors.New("a resumed creation keeps the backend it began with; run it again without --backend"))
+		}
 		printer.Print("create", progress.Info, "Resuming the creation of "+name)
 		return runRecreate(e, name, true, askBudget(f.force))
 	}
@@ -123,7 +132,7 @@ func createPublished(e env, typ string, f createFlags) int {
 	}
 	defer logFile.Close()
 	docker := published.Docker{Log: sbx.LogWriter(logFile)}
-	runner := sbx.Runner{Paths: guard.Default(), Log: logPath}
+	runner := sbx.Runner{Paths: guard.Default(), Log: logPath, Backend: backend}
 
 	// No sandbox of this name may exist, troupe's or not: keys are wired by sandbox name.
 	inventory, err := runner.Inventory(e.ctx)
@@ -132,6 +141,17 @@ func createPublished(e env, typ string, f createFlags) int {
 	}
 	if _, taken := inventory[name]; taken {
 		return report("create", fmt.Errorf("a sandbox named %s already exists", name))
+	}
+	if runner.Micro() {
+		// Names are shared by both backends: units, keys and records are all kept by name.
+		other := runner
+		other.Backend = ""
+		if inventory, err = other.Inventory(e.ctx); err != nil {
+			return report("create", err)
+		}
+		if _, taken := inventory[name]; taken {
+			return report("create", fmt.Errorf("a Docker Sandbox sandbox named %s already exists", name))
+		}
 	}
 	// Claim the name: the agent's keys folder, created exclusively, so a second create of the
 	// same name stops here and this one removes only what it made.
@@ -155,7 +175,14 @@ func createPublished(e env, typ string, f createFlags) int {
 	repository := machine.Registry + "/" + typ
 	host, _, _ := strings.Cut(machine.Registry, "/")
 	printer.Print("kit", progress.Started, "Finding the latest "+repository+" kit")
-	img, err := resolve(e, printer, docker, runner, repository, host)
+	var img published.Image
+	if runner.Micro() {
+		// Docker alone reads the kit: microsandbox gets the VM's image from Docker's build, so
+		// this machine's Docker login must be able to read it.
+		img, err = docker.Resolve(e.ctx, repository)
+	} else {
+		img, err = resolve(e, printer, docker, runner, repository, host)
+	}
 	var noKit published.NoKitError
 	if errors.As(err, &noKit) {
 		// Here the type was typed, so a kit the registry does not hold is most likely a typo.
@@ -177,6 +204,22 @@ func createPublished(e env, typ string, f createFlags) int {
 	settings, err := kitSettings(kit)
 	if err != nil {
 		return report("kit", err)
+	}
+	if runner.Micro() {
+		// Before any key is asked: a kit microsandbox cannot inject a key for is refused here.
+		declared, err := secret.KitServices(kit)
+		if err != nil {
+			return report("kit", err)
+		}
+		var natives []secret.Service
+		for _, s := range declared {
+			if s.Delivery == "native" {
+				natives = append(natives, secret.Service{Name: s.Name})
+			}
+		}
+		if _, err := microServices(natives, kit); err != nil {
+			return report("kit", err)
+		}
 	}
 	hasSlack := exists(filepath.Join(kit, "slack-app-manifest.json"))
 	if hasSlack && !exists(filepath.Join(kit, "env")) {
@@ -245,7 +288,7 @@ func createPublished(e env, typ string, f createFlags) int {
 	}
 	if _, err := published.Write(reg.Data, published.Agent{Name: name, DisplayName: display, Image: img, Sizes: sizes, Soul: soul,
 		Natives: given.natives, Services: given.placeholders, Env: agentEnv, SlackEnv: slackEnv,
-		Avatar: avatar, AvatarExt: ext, Created: time.Now()}); err != nil {
+		Avatar: avatar, AvatarExt: ext, Created: time.Now(), Backend: backend}); err != nil {
 		return report("create", err)
 	}
 	created = true
@@ -581,6 +624,40 @@ type source struct {
 	CreatedAt                string `json:"created_at"`
 	DisplayName              string `json:"display_name"`
 	Services                 []string
+	// Backend is what runs the agent's VM: "" for Docker Sandbox.
+	Backend string
+}
+
+// createBackend is --backend's value as source.json records it.
+func createBackend(flag string) (string, error) {
+	switch flag {
+	case "", "sbx":
+		return "", nil
+	case sbx.Microsandbox:
+		if !sbx.MicroInstalled() {
+			return "", errors.New("--backend microsandbox needs msb on PATH or in ~/.local/bin")
+		}
+		// The agent's unit starts its VM from troupe's own microsandbox state, never a scratch one.
+		if os.Getenv("TROUPE_MSB_HOME") != "" {
+			return "", errors.New("--backend microsandbox cannot be used with TROUPE_MSB_HOME set")
+		}
+		return sbx.Microsandbox, nil
+	}
+	return "", fmt.Errorf("--backend is sbx or %s", sbx.Microsandbox)
+}
+
+// agentBackend is the backend an agent was created on, from the source.json troupe wrote for
+// it: "" (Docker Sandbox) for every agent without one.
+func agentBackend(e env, name string) string {
+	reg, _, err := e.registry()
+	if err != nil {
+		return ""
+	}
+	s, err := readSource(filepath.Join(reg.Data, "agents", name))
+	if err != nil || s.Backend != sbx.Microsandbox {
+		return ""
+	}
+	return s.Backend
 }
 
 // addService records that a published agent now has a key for one more of its kit's placeholder
