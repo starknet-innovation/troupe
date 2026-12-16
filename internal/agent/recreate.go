@@ -645,7 +645,7 @@ func (r *recreation) initialize(ctx context.Context) error {
 		return Failure{"fresh_checks", "seed_receipt_identity_mismatch"}
 	}
 	if r.o.Kit.Slack != nil {
-		if err := r.step(ctx, "slack", r.slackSetup); err != nil {
+		if err := r.step(ctx, "Slack", r.slackSetup); err != nil {
 			return err
 		}
 	}
@@ -729,7 +729,7 @@ func (r *recreation) slackSetup(ctx context.Context) error {
 		}
 	}
 	if declared != 2 {
-		return Failure{"slack", "slack_tokens_not_among_the_agents_keys"}
+		return Failure{"Slack", "slack_tokens_not_among_the_agents_keys"}
 	}
 	action := "setup"
 	if r.pre.Mode == migrateMode {
@@ -742,15 +742,15 @@ func (r *recreation) slackSetup(ctx context.Context) error {
 	var result map[string]any
 	json.Unmarshal(lastLine(out), &result)
 	if err != nil || result["status"] != "passed" {
-		return Failure{"slack", Plain(result["class"])}
+		return Failure{"Slack", Plain(result["class"])}
 	}
 	// The agent's first setup learned its workspace (the bot token's): record it.
 	if r.o.Kit.Slack.Team == "" {
 		team, _ := result["team"].(string)
 		if err := r.o.Kit.recordWorkspace(team); err != nil {
-			return Failure{"slack", "slack_workspace_not_recorded"}
+			return Failure{"Slack", "slack_workspace_not_recorded"}
 		}
-		r.Printer.Print("slack", progress.Info, "Pinned to the Slack workspace "+team)
+		r.Printer.Print("Slack", progress.Info, "Pinned to the Slack workspace "+team)
 	}
 	return nil
 }

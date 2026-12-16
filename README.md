@@ -66,7 +66,8 @@ names: the agent is built from `REGISTRY/TYPE:VERSION`, whose tag never moves, n
 sizes) from the image it pinned, and keeps that with the kit's `/usr/share/troupe/` files (its
 default SOUL, its tools and a copy of its seeds) in troupe's data folder,
 asks for each service's key in the kit's order, after the kit's line on what the key is and
-where to get it (hidden; Enter skips an optional one), and stores
+where to get it (hidden; Enter skips an optional one; every question troupe asks is in bold cyan on a
+terminal, so it is plain that it waits for you, and plain text with `NO_COLOR` set), and stores
 it as strongly as the machine allows ([key protection](#key-protection)), and writes the agent's
 record and seeds to `~/.local/share/troupe/agents/NAME/` (`agent.json`). Then it builds the
 VM's image with Docker (the pinned kit with the agent's seeds laid over the kit's), hands it to
@@ -93,8 +94,8 @@ characters, Slack's limit for an app.
 
 **Slack.** A type whose kit ships a Slack app manifest (`coder`) sets Slack up at `create`: troupe
 prints a link that opens Slack's create-from-manifest flow pre-filled with the whole manifest
-(the whole address, which every terminal shows; no file is written), with the steps after it, then asks for the app-level and bot tokens (hidden) and the
-member ID of the agent's manager (usually yours). The manager starts as the only person the
+(the whole address, alone on its line so it copies cleanly; no file is written), then asks for the
+app-level and bot tokens (hidden), each after the kit's `help` on where to find it, and the member ID of the agent's manager (usually yours). The manager starts as the only person the
 agent talks to, and once they DM it, its notices go to that DM (the bot cannot open a DM
 itself). From then on the manager runs it from
 Slack: they admit other people (who may give it work, not change its configuration), point it
@@ -127,7 +128,7 @@ the kit decides what an agent without it does.
 once (no plain http, even by redirect), a PNG or JPEG of at most 5 MiB, checked by its first
 bytes and never decoded on the host. It becomes the agent's seed `assets/profile-picture.png`
 (or `.jpg`), its SOUL says where it is so the agent can look at it. A manifest cannot carry the Slack app's
-icon, so the Slack steps say to upload the same picture by hand (download it first if you gave an
+icon, so after the Slack tokens `create` says where to upload the same picture by hand (download it first if you gave an
 address); nothing is copied to your folder.
 
 Day to day:

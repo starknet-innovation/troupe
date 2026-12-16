@@ -415,7 +415,7 @@ func pruneReceipts(name, current string) {
 // TerminalConfirm asks on a terminal and accepts only y or yes.
 func TerminalConfirm(in io.Reader, out io.Writer) func(string) bool {
 	return func(question string) bool {
-		fmt.Fprint(out, question)
+		progress.Ask(out, question)
 		answer, _ := bufio.NewReader(in).ReadString('\n')
 		answer = strings.ToLower(strings.TrimSpace(answer))
 		return answer == "y" || answer == "yes"

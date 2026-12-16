@@ -306,8 +306,9 @@ type keys struct {
 var slackMember = regexp.MustCompile(`^[UW][A-Z0-9]{2,}$`)
 
 // askKeys asks for each service the kit declares, in its order, storing each key at the agent's tier;
-// Enter skips an optional one. At the kit's first Slack service it gives the Slack app's setup
-// first, and after the last one it asks for the agent's Slack manager.
+// Enter skips an optional one. Before the kit's first Slack service it gives the link that creates
+// the Slack app, and after the last one the icon step, for an agent with a picture, and the
+// question for its Slack manager.
 func askKeys(e env, printer *progress.Printer, kit, name, display string, avatar bool) (keys, error) {
 	var k keys
 	declared, err := secret.KitServices(kit)
@@ -324,13 +325,17 @@ func askKeys(e env, printer *progress.Printer, kit, name, display string, avatar
 	shown := false
 	for i, s := range declared {
 		if s.Slack && !shown {
-			if err := slackSteps(printer, kit, display, avatar); err != nil {
+			if err := slackApp(printer, kit, display); err != nil {
 				return k, err
 			}
 			shown = true
 		}
 		if s.Help != "" {
-			printer.Print("keys", progress.Info, s.Help)
+			step := "keys"
+			if s.Slack {
+				step = slackStep
+			}
+			printer.Print(step, progress.Info, s.Help)
 		}
 		prompt := s.Prompt + " (hidden): "
 		if !s.Required {
@@ -350,6 +355,10 @@ func askKeys(e env, printer *progress.Printer, kit, name, display string, avatar
 			k.services = append(k.services, s.Name)
 		}
 		if i == lastSlack {
+			if avatar {
+				// The picture as given, never its address here: an address may carry a token.
+				printer.Print(slackStep, progress.Info, "Optionally, open Settings > Basic Information > Display Information > App icon and upload the picture given with --avatar (download it first if you gave an address)")
+			}
 			if k.slackManager, err = askSlackManager(e, printer); err != nil {
 				return k, err
 			}
@@ -368,9 +377,10 @@ func storeKey(e env, s secret.KitService, value []byte, name string) error {
 // readSecret reads a key without echoing it; tests replace it.
 var readSecret = secret.TerminalReader
 
-// slackSteps prints how to create the agent's Slack app: a one-click link that opens Slack's
+// slackApp prints how to create the agent's Slack app: a one-click link that opens Slack's
 // create-from-manifest flow pre-filled with the whole manifest, so no file is left behind.
-func slackSteps(printer *progress.Printer, kit, display string, avatar bool) error {
+// Where each token is found is its service's help, printed before its prompt like any key's.
+func slackApp(printer *progress.Printer, kit, display string) error {
 	manifest, err := registry.SlackManifestIn(kit, display)
 	if err != nil {
 		return err
@@ -379,26 +389,16 @@ func slackSteps(printer *progress.Printer, kit, display string, avatar bool) err
 	if err := json.Compact(&compact, manifest); err != nil {
 		return err
 	}
-	link := "https://api.slack.com/apps?new_app=1&manifest_json=" + url.QueryEscape(compact.String())
+	printer.Print(slackStep, progress.Info, "Open this link to create the Slack app. Pick the workspace, review and click Create:")
 	// The whole address, which every terminal shows and most open on a click: a clickable label
-	// alone (OSC 8) shows as plain text, with no address, where a terminal lacks it. Never last
-	// on the line: a progress line ends with a period, which would join the link.
-	open := "Open " + link + " to create " + display + "'s Slack app"
-	steps := []string{
-		open + ": pick the workspace, review and Create",
-		// The app-level token first: Slack opens the new app on Basic Information.
-		"Basic Information, App-Level Tokens: generate one with the connections:write scope and copy it (xapp-…)",
-		"Install to Workspace, then copy the Bot User OAuth Token (xoxb-…)",
-	}
-	if avatar {
-		// The picture as given, never its address here: an address may carry a token.
-		steps = append(steps, "Optional: Basic Information, Display Information, App icon: upload the picture given with --avatar (download it first if you gave an address)")
-	}
-	for i, step := range steps {
-		printer.Print("slack", progress.Info, fmt.Sprintf("%d. %s", i+1, step))
-	}
-	return nil
+	// alone (OSC 8) shows as plain text, with no address, where a terminal lacks it. Alone on
+	// its line, with no label and no period, so copying the line copies the link.
+	_, err = fmt.Fprintln(printer.Out, "https://api.slack.com/apps?new_app=1&manifest_json="+url.QueryEscape(compact.String()))
+	return err
 }
+
+// slackStep labels the lines of the Slack app's setup.
+const slackStep = "Slack"
 
 // askSlackManager asks for the agent's manager, as a member ID: the app cannot look people up
 // (it has no users:read). The manager is the one person the agent first talks to, and its
@@ -416,7 +416,7 @@ func askSlackManager(e env, printer *progress.Printer) (string, error) {
 		if tries == 2 {
 			return "", errors.New("the manager must be a member ID, such as U0123456789")
 		}
-		printer.Print("slack", progress.Info, "That is not a member ID: open the person's profile, click ⋮ and Copy member ID (U…)")
+		printer.Print(slackStep, progress.Info, "That is not a member ID: open the person's profile, click ⋮ and Copy member ID (U…)")
 	}
 }
 
@@ -595,7 +595,7 @@ var readLine = func(ctx context.Context, prompt string) (string, error) {
 		case <-done:
 		}
 	}()
-	fmt.Fprint(tty, prompt)
+	progress.Ask(tty, prompt)
 	line, err := bufio.NewReader(io.LimitReader(tty, 8192)).ReadString('\n')
 	if ctx.Err() != nil {
 		return "", secret.ErrInterrupted

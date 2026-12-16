@@ -77,3 +77,31 @@ func TestInterruptEndsThePromptAtOnce(t *testing.T) {
 		t.Fatal("echo was left off")
 	}
 }
+
+// A question stands out on a terminal, and what is typed after it does not; NO_COLOR and a
+// terminal without colors keep it plain.
+func TestThePromptIsColoredOnATerminal(t *testing.T) {
+	for _, c := range []struct{ term, noColor, want string }{
+		{"xterm-256color", "", "\x1b[1;36mSecret:\x1b[0m "},
+		{"xterm-256color", "1", "Secret: "},
+		{"dumb", "", "Secret: "},
+		{"", "", "Secret: "},
+	} {
+		t.Setenv("TERM", c.term)
+		t.Setenv("NO_COLOR", c.noColor)
+		master, terminal := pty(t)
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			master.Write([]byte("typed\n"))
+		}()
+		if _, err := readHidden(context.Background(), terminal, "Secret: "); err != nil {
+			t.Fatal(err)
+		}
+		master.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		shown := make([]byte, 4096)
+		n, _ := master.Read(shown)
+		if got := string(bytes.TrimRight(shown[:n], "\r\n")); got != c.want {
+			t.Errorf("TERM=%q NO_COLOR=%q: %q, want %q", c.term, c.noColor, got, c.want)
+		}
+	}
+}

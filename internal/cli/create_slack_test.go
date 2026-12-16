@@ -99,25 +99,31 @@ func kitWithSlack(t *testing.T) string {
 	return kit
 }
 
-// The steps leave nothing in the operator's folder: the link carries the whole manifest.
-func TestTheSlackStepsAreAOneClickLinkAndWriteNothing(t *testing.T) {
+// Creating the app leaves nothing in the operator's folder: the link carries the whole manifest,
+// alone on its line and plain, so copying the line copies a working address on any terminal.
+func TestTheSlackAppIsALinkAloneOnItsLineAndWritesNothing(t *testing.T) {
 	kit := kitWithSlack(t)
 	dir := t.TempDir()
 	t.Chdir(dir)
 	var out bytes.Buffer
 	printer := &progress.Printer{Agent: "Mr. Doyle", Out: &out, Err: &out, Now: time.Now}
-	if err := slackSteps(printer, kit, "Mr. Doyle", true); err != nil {
+	if err := slackApp(printer, kit, "Mr. Doyle"); err != nil {
 		t.Fatal(err)
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
 		t.Fatalf("left %v in the operator's folder", entries)
 	}
-	text := out.String()
-	i := strings.Index(text, "https://api.slack.com/apps?new_app=1&manifest_json=")
-	if i < 0 {
-		t.Fatalf("no link:\n%s", text)
+	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	if len(lines) != 2 || lines[0] != "Mr. Doyle Slack: Open this link to create the Slack app. Pick the workspace, review and click Create:" {
+		t.Fatalf("lines %q", lines)
 	}
-	link, _ := url.Parse(strings.Fields(text[i:])[0])
+	if !strings.HasPrefix(lines[1], "https://api.slack.com/apps?new_app=1&manifest_json=") || strings.ContainsAny(lines[1], " \x1b") {
+		t.Fatalf("link line %q", lines[1])
+	}
+	link, err := url.Parse(lines[1])
+	if err != nil {
+		t.Fatal(err)
+	}
 	var decoded map[string]any
 	if err := json.Unmarshal([]byte(link.Query().Get("manifest_json")), &decoded); err != nil {
 		t.Fatalf("the link's manifest: %v", err)
@@ -125,14 +131,44 @@ func TestTheSlackStepsAreAOneClickLinkAndWriteNothing(t *testing.T) {
 	if info, _ := decoded["display_information"].(map[string]any); info["name"] != "Mr. Doyle" {
 		t.Fatalf("the link's manifest names %v", decoded["display_information"])
 	}
-	for _, want := range []string{"xapp-", "xoxb-", "connections:write", "upload the picture given with --avatar"} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("the steps lack %q:\n%s", want, text)
+}
+
+// Each Slack token's help comes right before its own prompt, after the link; the icon step, only
+// for an agent with a picture, waits until both tokens are in.
+func TestEachSlackTokenIsAskedRightAfterItsHelp(t *testing.T) {
+	defer func(saved func(context.Context, string) (string, error)) { readLine = saved }(readLine)
+	defer func(saved func(context.Context) func(string) ([]byte, error)) { readSecret = saved }(readSecret)
+	kit := kitWithSlack(t)
+	home(t)
+	os.WriteFile(filepath.Join(kit, "services.json"), []byte(`{"services":[
+ {"name":"other","prompt":"Other","help":"Other help","env":"OTHER_API_KEY","hosts":["api.example.com"]},
+ {"name":"slack-app","prompt":"App","help":"App help","slack":true,"env":"SLACK_APP_TOKEN","hosts":["slack.com"]},
+ {"name":"slack-bot","prompt":"Bot","help":"Bot help","slack":true,"env":"SLACK_BOT_TOKEN","hosts":["slack.com"]}]}`), 0o644)
+	for _, avatar := range []bool{false, true} {
+		var out bytes.Buffer
+		readSecret = func(context.Context) func(string) ([]byte, error) {
+			return func(prompt string) ([]byte, error) { out.WriteString(prompt + "\n"); return nil, nil }
 		}
-	}
-	// In the order the tokens are asked for: the app-level token, then the bot token.
-	if strings.Index(text, "xapp-") > strings.Index(text, "xoxb-") {
-		t.Fatalf("the bot token comes before the app-level token:\n%s", text)
+		readLine = func(context.Context, string) (string, error) { out.WriteString("manager\n"); return "U0MANAGER1", nil }
+		printer := &progress.Printer{Agent: "Jane", Out: &out, Err: &out, Now: time.Now}
+		if _, err := askKeys(env{ctx: context.Background(), out: &out, err: &out}, printer, kit, "jane", "Jane", avatar); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"Jane keys: Other help.", "Other (hidden, Enter to skip): ", "Jane Slack: Open this link", "https://api.slack.com/",
+			"Jane Slack: App help.", "App (hidden, Enter to skip): ", "Jane Slack: Bot help.", "Bot (hidden, Enter to skip): "}
+		if avatar {
+			want = append(want, "Jane Slack: Optionally, open Settings > Basic Information > Display Information > App icon")
+		}
+		want = append(want, "manager")
+		got := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+		if len(got) != len(want) {
+			t.Fatalf("avatar %v: %q", avatar, got)
+		}
+		for i := range want {
+			if !strings.HasPrefix(got[i], want[i]) {
+				t.Fatalf("avatar %v, line %d: %q, want %q", avatar, i, got[i], want[i])
+			}
+		}
 	}
 }
 
@@ -225,26 +261,6 @@ func TestKitSettingsAreAskedAndMatchTheirPattern(t *testing.T) {
 		if _, err := askSettings(e, printer, []published.Setting{{Env: "ANY", Prompt: "Any", Pattern: ".*"}}); err == nil {
 			t.Fatalf("%q accepted", answer)
 		}
-	}
-}
-
-// The Slack link is the whole address, plain, even on a terminal: a terminal without clickable
-// labels would show a label alone, with no address to open.
-func TestTheSlackLinkIsTheWholeAddress(t *testing.T) {
-	kit := kitWithSlack(t)
-	t.Chdir(t.TempDir())
-	var out bytes.Buffer
-	printer := &progress.Printer{Agent: "Jane", Out: &out, Err: &out, Now: time.Now}
-	if err := slackSteps(printer, kit, "Jane", false); err != nil {
-		t.Fatal(err)
-	}
-	first := strings.SplitN(out.String(), "\n", 2)[0]
-	if !strings.Contains(first, "Open https://api.slack.com/apps?new_app=1&manifest_json=") || strings.Contains(out.String(), "\x1b") {
-		t.Fatalf("first step %q", first)
-	}
-	// No picture, no icon step.
-	if strings.Contains(out.String(), "App icon") {
-		t.Fatalf("an icon step without a picture:\n%s", out.String())
 	}
 }
 

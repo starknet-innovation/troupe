@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/starknet-innovation/troupe/internal/progress"
 )
 
 // ErrInterrupted is the operator pressing Ctrl+C at the prompt.
@@ -59,7 +61,7 @@ func readHidden(ctx context.Context, tty *os.File, prompt string) ([]byte, error
 	// Echo comes back before anything else can happen: on return, and on Ctrl+C before the
 	// read is ended, so nothing typed afterwards is hidden or shown out of turn.
 	defer termios(tty, syscall.TCSETS, &saved)
-	fmt.Fprint(tty, prompt)
+	progress.Ask(tty, prompt)
 	done := make(chan struct{})
 	defer close(done)
 	go func() {

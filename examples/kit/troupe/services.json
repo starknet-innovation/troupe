@@ -3,9 +3,11 @@
     {"name": "model", "prompt": "Model provider API key",
      "help": "The key of the model provider this kit's config.yaml names.", "required": true,
      "env": "MODEL_API_KEY", "hosts": ["api.example.com"]},
-    {"name": "slack-app", "prompt": "Slack app-level token (xapp-…)", "required": true, "slack": true,
+    {"name": "slack-app", "prompt": "Slack app-level token (xapp-…)",
+     "help": "In the new app, open Settings > Basic Information > App-Level Tokens > Generate Token and Scopes. Add the connections:write scope, generate the token and copy it.", "required": true, "slack": true,
      "env": "SLACK_APP_TOKEN", "hosts": ["slack.com"]},
-    {"name": "slack-bot", "prompt": "Slack bot token (xoxb-…)", "required": true, "slack": true,
+    {"name": "slack-bot", "prompt": "Slack bot token (xoxb-…)",
+     "help": "In the same app, open Features > OAuth & Permissions > OAuth Tokens > Install to Workspace. Approve it, then copy the Bot User OAuth Token.", "required": true, "slack": true,
      "env": "SLACK_BOT_TOKEN", "hosts": ["slack.com", "files.slack.com"]}
   ]
 }
