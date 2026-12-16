@@ -103,14 +103,14 @@ machine. troupe checks only the shape of these live settings: a manager on an al
 member IDs, and a home that is never a boundary channel. A `reset` starts the agent from what
 `create` was given, so the manager then tells it again; `upgrade` keeps them. The Slack tokens
 are keys like any other: the gateway reads `SLACK_APP_TOKEN` and `SLACK_BOT_TOKEN` from its
-environment, where each holds a placeholder, and nothing of them is written to the agent's
-`.env`. The host makes no call to Slack: the checks of the app, the workspace and the boundary
-run as a job in the VM, with those placeholders. The agent keeps its own `slack.env`
-in its folder, holding the workspace its bot token belongs to, learned and pinned at its first
-Slack setup. A `create` or `reset` also checks this machine's boundary channels, if set (`troupe config
-set slack-boundary-public C…` and `slack-boundary-private`), which the agent must be unable to
-read or post in; unset, no boundary is checked. A kit's `env` file starts the agent's
-`.env`.
+environment, where each holds a placeholder. The agent's `.env` names the bot token's
+placeholder too, never the token, since `hermes send` run by the agent reads it there. The host
+makes no call to Slack: the checks of the app, the workspace and the boundary run as a job in
+the VM, with those placeholders. The agent keeps its own `slack.env` in its folder, holding the
+workspace its bot token belongs to, learned and pinned at its first Slack setup. A `create` or
+`reset` also checks this machine's boundary channels, if set (`troupe config set
+slack-boundary-public C…` and `slack-boundary-private`), which the agent must be unable to read
+or post in; unset, no boundary is checked. A kit's `env` file starts the agent's `.env`.
 
 **Kit settings.** A kit may also declare settings in its label: values that are not keys,
 which `create` asks for before the keys, shown as typed, each after the kit's line on what it is.

@@ -5,17 +5,19 @@ The agent's Slack channel, for kits whose base kit has slack.env. Reads request.
     {"home": {"scope_id": TEAM}, "scopes": [...],
      "boundary": {"public": CHANNEL, "private": CHANNEL}}
 
-The tokens are never in the request or in a file: SLACK_BOT_TOKEN and SLACK_APP_TOKEN are in
-the VM's environment, where each holds a placeholder the VM runtime swaps for the key on
-Slack's hosts only. The gateway reads them from its environment the same way.
+The tokens are never in the request, in a file or in the VM: SLACK_BOT_TOKEN and SLACK_APP_TOKEN
+are in its environment, where each holds a placeholder the VM runtime swaps for the key on
+Slack's hosts only. The gateway reads them from its environment the same way. Hermes hides both
+variables from the agent's own commands, and `hermes send` run there reads .env instead, so .env
+names the bot token's placeholder.
 
 The agent's manager, allowlist and home are live state in its .env, which the manager changes
 by telling the agent; each job checks their shape, never their values (check_live_slack).
 
 setup, before the gateway's first start: Slack must be the only channel the config enables;
-writes Slack's fixed settings into .env, keeping its manager, allowlist and home and removing
-any token line; proves the bot token holds exactly the app manifest's scopes, that calls it lacks are
-refused and that it cannot read, react, post or upload in channels it is not in; then
+writes Slack's fixed settings and the bot token's placeholder into .env, keeping its manager,
+allowlist and home and replacing any token line; proves the bot token holds exactly the app
+manifest's scopes, that calls it lacks are refused and that it cannot read, react, post or upload in channels it is not in; then
 authenticates both tokens. move, for a VM an agent was moved into with its Slack app and
 tokens unchanged: the same .env and workspace checks and both tokens' authentication, without
 the scope and boundary probes, which test the app, not the VM. probe: the bot and app tokens
@@ -93,13 +95,15 @@ def check_live_slack(boundary, root=HOME):
     return allowed
 
 
-def slack_env(text):
-    """The .env with Slack's fixed settings and no token, keeping the manager, the allowlist,
-    the home and every other setting."""
+def slack_env(text, bot):
+    """The .env with Slack's fixed settings and the bot token's placeholder, never a token,
+    keeping the manager, the allowlist, the home and every other setting."""
+    require(bot == '$MSB_SLACK_BOT_TOKEN', 'slack_token_is_not_a_placeholder')
     keep = ('SLACK_MANAGER', 'SLACK_HOME_CHANNEL', 'SLACK_ALLOWED_USERS')
-    lines = [line for line in text.splitlines()
-             if not line.split('=', 1)[0].strip().startswith('SLACK_') or line.split('=', 1)[0].strip() in keep]
-    lines += ['SLACK_ALLOW_BOTS=none']
+    # Hermes reads `export NAME=value` as NAME too.
+    names = [(re.sub(r'^\s*export\s+', '', line).split('=', 1)[0].strip(), line) for line in text.splitlines()]
+    lines = [line for name, line in names if not name.startswith('SLACK_') or name in keep]
+    lines += ['SLACK_ALLOW_BOTS=none', 'SLACK_BOT_TOKEN=' + bot]
     return '\n'.join(lines).strip() + '\n'
 
 
@@ -282,7 +286,7 @@ def setup(request, client, root=HOME, probes=True):
     require(get_running_pid() is None, 'gateway_started_before_initialization')
     only_slack(root)
     check_live_slack(request['boundary'], root)
-    atomic(root / '.env', slack_env((root / '.env').read_text()).encode())
+    atomic(root / '.env', slack_env((root / '.env').read_text(), tokens()['SLACK_BOT_TOKEN']).encode())
     auth = client.auth_test()
     # No workspace on record (an agent troupe created from a published kit, set up the first
     # time): the bot token's own team becomes the agent's, recorded by the host and checked from

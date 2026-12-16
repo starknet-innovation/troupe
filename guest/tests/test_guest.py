@@ -357,7 +357,7 @@ class Slack(unittest.TestCase):
         home = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, home)
         (home / '.env').write_text('SLACK_MANAGER=U0ONE\nSLACK_HOME_CHANNEL=U0ONE\nSLACK_ALLOWED_USERS=U0ONE\n'
-                                   'SLACK_BOT_TOKEN=old\nOTHER=kept\n')
+                                   'SLACK_BOT_TOKEN=old\nexport SLACK_BOT_TOKEN=old\nOTHER=kept\n')
         (home / 'config.yaml').write_text(yaml.safe_dump({'platforms': {p: {'enabled': True} for p in platforms}}))
         return home
 
@@ -441,13 +441,21 @@ class Slack(unittest.TestCase):
         with self.assertRaisesRegex(slack.Failure, 'slack_workspace_unknown'):
             slack.probe(self.client(), self.published(scope_id=''))
 
-    def test_setup_writes_no_token_and_keeps_the_rest(self):
-        # The seeded .env held a token line: setup removes it, and writes none.
+    def test_setup_writes_only_the_bot_placeholder_and_keeps_the_rest(self):
+        # The seeded .env held token lines: the placeholder replaces them.
         home = self.home()
         self.setup(self.client(), home)
         env = (home / '.env').read_text()
         self.assertEqual(env, 'SLACK_MANAGER=U0ONE\nSLACK_HOME_CHANNEL=U0ONE\nSLACK_ALLOWED_USERS=U0ONE\nOTHER=kept\n'
-                              'SLACK_ALLOW_BOTS=none\n')
+                              'SLACK_ALLOW_BOTS=none\nSLACK_BOT_TOKEN=$MSB_SLACK_BOT_TOKEN\n')
+
+    def test_a_real_token_is_never_written(self):
+        home = self.home()
+        before = (home / '.env').read_text()
+        with mock.patch.object(self, 'environ', {**self.environ, 'SLACK_BOT_TOKEN': 'xoxb-fixture'}), \
+                self.assertRaisesRegex(slack.Failure, 'slack_token_is_not_a_placeholder'):
+            self.setup(self.client(), home)
+        self.assertEqual((home / '.env').read_text(), before)
 
     def test_the_tokens_come_from_the_environment(self):
         self.assertEqual(slack.tokens(self.environ), self.environ)

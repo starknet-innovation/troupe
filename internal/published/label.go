@@ -107,7 +107,7 @@ func (k Kit) Encode() (string, error) {
 
 // SettingsClash refuses a setting that would set a line the kit's env template sets, or a
 // service's variable: each line of an agent's .env has one writer, and a service's variable is
-// the VM's, never the .env's.
+// troupe's alone to set.
 func SettingsClash(settings []Setting, template []byte, services []secret.KitService) error {
 	taken := map[string]bool{}
 	for _, line := range strings.Split(string(template), "\n") {
