@@ -345,7 +345,7 @@ with socket.create_connection((sys.argv[1], 443), timeout=20) as raw:
 	placeholders("after a rotation")
 
 	// --- secret set, a service the VM does not have yet: declared in place, in the same VM.
-	extra := secret.KitService{Name: "live-extra", Prompt: "Live test key", Env: "LIVE_EXTRA_KEY", Hosts: []string{"example.com", "www.example.com"}}
+	extra := secret.KitService{Name: "live-extra", Prompt: "Live test key", Env: "LIVE_EXTRA_KEY", Hosts: []string{"api.github.com", "github.com"}}
 	kitServices, _ := json.Marshal(map[string]any{"services": append(declared, extra)})
 	if err := os.WriteFile(filepath.Join(base, secret.ServicesFile), kitServices, 0o644); err != nil {
 		t.Fatal(err)
@@ -361,6 +361,11 @@ with socket.create_connection((sys.argv[1], 443), timeout=20) as raw:
 	placeholders("after a new service")
 	if vm().ID != first.ID || len(vm().Secrets) != len(services)+1 {
 		t.Fatalf("after a new service: %d secrets declared, or another VM", len(vm().Secrets))
+	}
+	// One service's placeholder may reach another's host, as it is: an agent that read one in its
+	// own files sends it to its model with the rest of the conversation.
+	if got := rootOut(`curl -sS -m 30 -o /dev/null -w '%{http_code}' -H 'X-Text: $MSB_` + list[0].Env + `' https://api.github.com/zen`); got != "200" {
+		t.Fatalf("a placeholder sent to another service's host: %q", got)
 	}
 
 	// --- resize, in place: both disks keep what they hold.

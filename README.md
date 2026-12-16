@@ -225,14 +225,14 @@ as in every command, only confirms an agent over the machine's budget.
 
 ## Secrets
 
-`troupe secret set AGENT SERVICE` asks for a key without showing it and stores it at the agent's
-[key protection](#key-protection). A VM takes its keys when it starts, so `set` then lets a
-running agent finish its work and starts its VM again (the same VM, with everything on it); a
-service the VM does not have yet is declared to it first (`msb modify NAME --secret
-VARIABLE@HOSTS`). An upgrade, rebuild or reset that stopped on a bad key is finished by rotating that
-key and running the command again. `troupe secret check AGENT` proves every key stored and readable, and
-declared to the VM for exactly the hosts its kit names, without showing one. An agent's
-services are those its kit's label declares.
+`troupe secret set AGENT SERVICE` asks for a key without showing it and stores it at the
+agent's [key protection](#key-protection). A VM takes its keys when it starts, so `set` then
+lets a running agent finish its work and starts its VM again (the same VM, with everything on
+it); a service the VM does not have yet is declared to it first (`msb modify NAME --secret
+VARIABLE:passthrough=*@HOSTS`). An upgrade, rebuild or reset that stopped on a bad key is
+finished by rotating that key and running the command again. `troupe secret check AGENT` proves
+every key stored and readable, and declared to the VM for exactly the hosts its kit names,
+without showing one. An agent's services are those its kit's label declares.
 
 ### Key protection
 
@@ -285,8 +285,9 @@ answers, files, logs, names. troupe holds these lines:
   it in the VM's host process, which runs as the host user, for as long as the VM runs. The
   VM sees a placeholder in the key's variable. When a request from the VM to one of the hosts
   the kit declared for that key carries the placeholder in a header, `msb` puts the key in its
-  place on the way out; to any other host the placeholder goes as it is, and it is never the
-  key. A placeholder in a URL is not replaced.
+  place on the way out; to any other host the placeholder goes as it is, never the key
+  (`passthrough=*`: `msb` would otherwise refuse a request that carries one key's placeholder to
+  another key's host). A placeholder in a URL is not replaced.
 - **TLS is inspected only where a key goes.** `msb` decrypts HTTPS only to the hosts a key is
   declared for, with a certificate authority of its own that the VM trusts. Every other host's
   TLS passes untouched, checked by the name in its handshake only, so containers and builds in

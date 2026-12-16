@@ -368,7 +368,7 @@ func TestKitServicesNameTheirVariableAndHosts(t *testing.T) {
  {"name":"slack-bot","prompt":"Slack bot token","slack":true,"env":"SLACK_BOT_TOKEN","hosts":["slack.com","files.slack.com"]}]}`), 0o644)
 	declared, err := KitServices(base)
 	if err != nil || len(declared) != 2 || !declared[0].Required || !declared[1].Slack ||
-		declared[1].Service().Secret() != "SLACK_BOT_TOKEN@slack.com,files.slack.com" {
+		declared[1].Service().Secret() != "SLACK_BOT_TOKEN:passthrough=*@slack.com,files.slack.com" {
 		t.Fatalf("declared %+v, %v", declared, err)
 	}
 	for name, entry := range map[string]string{

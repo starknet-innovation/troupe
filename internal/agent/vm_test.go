@@ -28,7 +28,7 @@ func TestCreateArgsDeclareSizePolicyAndSecretsButNoKey(t *testing.T) {
 		" --cpus 8 --max-cpus 8 --memory 12G --max-memory 12G --root-disk 100G" +
 		" --mount-owned /var/lib/docker:kind=disk,size=20G" +
 		" --net-default-egress deny --net-rule allow@dns,allow@public:tcp:443 --tls-bypass *" +
-		" --secret PROVIDER_API_KEY@api.example.com --secret CHAT_BOT_TOKEN@chat.example.com,files.example.com"
+		" --secret PROVIDER_API_KEY:passthrough=*@api.example.com --secret CHAT_BOT_TOKEN:passthrough=*@chat.example.com,files.example.com"
 	if args != want {
 		t.Errorf("create:\n%s\nwant:\n%s", args, want)
 	}

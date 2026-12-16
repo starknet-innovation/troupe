@@ -153,7 +153,7 @@ case "$1" in
         --name) name=$2 ;;
         --cpus) cpus=$2 ;;
         --memory) mib=$(( ${2%G} * 1024 )) ;;
-        --secret) var=${2%%@*}; echo "$var ${2#*@}" >> "$d/secrets.new"
+        --secret) var=${2%%[:@]*}; echo "$var ${2#*@}" >> "$d/secrets.new"
                   eval "value=\${$var:-}"; [ -n "$value" ] && keys="$keys $var" ;;
       esac
       shift 2
@@ -172,7 +172,7 @@ case "$1" in
       case "$1" in
         --cpus) cpus=$2 ;;
         --memory) mib=$(( ${2%G} * 1024 )) ;;
-        --secret) var=${2%%@*}; grep -v "^$var " "$d/secrets-$name" > "$d/secrets.new"
+        --secret) var=${2%%[:@]*}; grep -v "^$var " "$d/secrets-$name" > "$d/secrets.new"
                   echo "$var ${2#*@}" >> "$d/secrets.new"; mv "$d/secrets.new" "$d/secrets-$name" ;;
       esac
       shift 2

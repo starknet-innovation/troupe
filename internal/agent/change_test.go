@@ -201,7 +201,7 @@ func TestRekeyDeclaresAServiceTheVMLacks(t *testing.T) {
 			if err := h.agent.Rekey(context.Background(), botKey); err != nil {
 				t.Fatalf("%v\n%s", err, h.calls())
 			}
-			h.order("job drain engage", "systemctl stop hermes-vm@ada.service", "msb modify ada --secret SLACK_BOT_TOKEN@slack.com,files.slack.com\n",
+			h.order("job drain engage", "systemctl stop hermes-vm@ada.service", "msb modify ada --secret SLACK_BOT_TOKEN:passthrough=*@slack.com,files.slack.com\n",
 				"systemctl start hermes-vm@ada.service", "job ready")
 			if strings.Contains(h.calls(), "MODIFIED A VM THAT IS NOT STOPPED") || !strings.Contains(h.read("secrets-ada"), "SLACK_BOT_TOKEN slack.com,files.slack.com\n") {
 				t.Fatalf("calls:\n%s\nsecrets:\n%s", h.calls(), h.read("secrets-ada"))
@@ -211,7 +211,7 @@ func TestRekeyDeclaresAServiceTheVMLacks(t *testing.T) {
 	// A stopped agent's VM gets the service and stays stopped.
 	h := rekeyHost(t)
 	h.stopped()
-	if err := h.agent.Rekey(context.Background(), botKey); err != nil || !h.has("msb modify ada --secret SLACK_BOT_TOKEN@slack.com,files.slack.com") {
+	if err := h.agent.Rekey(context.Background(), botKey); err != nil || !h.has("msb modify ada --secret SLACK_BOT_TOKEN:passthrough=*@slack.com,files.slack.com") {
 		t.Fatalf("%v\n%s", err, h.calls())
 	}
 	for _, step := range []string{"job", "BOOTED", "systemctl start", "systemctl stop", "msb stop"} {

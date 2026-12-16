@@ -72,8 +72,8 @@ func TestNamesRecordBaseServicesAndEnv(t *testing.T) {
 	}
 	// Only the services the agent has keys for, in the kit's order, with the kit's variable and hosts.
 	services, err := r.Services("ada")
-	if err != nil || len(services) != 2 || services[0].Secret() != "MODEL_API_KEY@api.example.com" ||
-		services[1].Secret() != "SLACK_BOT_TOKEN@slack.com,files.slack.com" {
+	if err != nil || len(services) != 2 || services[0].Secret() != "MODEL_API_KEY:passthrough=*@api.example.com" ||
+		services[1].Secret() != "SLACK_BOT_TOKEN:passthrough=*@slack.com,files.slack.com" {
 		t.Fatalf("services %+v, %v", services, err)
 	}
 	env, err := r.Env("ada")

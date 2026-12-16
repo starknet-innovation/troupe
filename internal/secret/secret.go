@@ -37,8 +37,13 @@ type Service struct {
 	Hosts []string `json:"hosts"`
 }
 
-// Secret is the service as msb's --secret takes it: VARIABLE@HOST,HOST.
-func (s Service) Secret() string { return s.Env + "@" + strings.Join(s.Hosts, ",") }
+// Secret is the service as msb's --secret takes it: VARIABLE:passthrough=*@HOST,HOST. The key goes
+// to those hosts only. passthrough lets the placeholder, which is no secret, go to any other host
+// as it is: without it msb refuses the whole request, so an agent that had read a placeholder
+// (its environment, its own configuration) could not reach its model again in that conversation.
+func (s Service) Secret() string {
+	return s.Env + ":passthrough=*@" + strings.Join(s.Hosts, ",")
+}
 
 // ServicesFile is the file of a kit's source that declares its services.
 const ServicesFile = "services.json"
