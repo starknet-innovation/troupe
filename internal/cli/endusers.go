@@ -158,7 +158,15 @@ func chatCommand(e env, args []string) int {
 	if !terminal(os.Stdin) || !terminal(os.Stdout) {
 		return fail(e, errors.New("chat needs a terminal"))
 	}
-	return a.Report(a.Chat(e.ctx, os.Stdin, os.Stdout, os.Stderr))
+	kit, err := e.registry().Base(rest[0])
+	if err != nil {
+		return fail(e, err)
+	}
+	defaults, err := published.ReadDefaults(kit)
+	if err != nil {
+		return fail(e, err)
+	}
+	return a.Report(a.Chat(e.ctx, defaults.ChatProfile, operatorTerminal()))
 }
 
 // reservedName is a name whose records would collide with troupe's own shared ones

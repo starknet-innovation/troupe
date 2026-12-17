@@ -147,3 +147,15 @@ func TestARetiredSettingIsNamedAndUnset(t *testing.T) {
 		t.Fatalf("after unset: %+v %v", m, err)
 	}
 }
+
+func TestZoneNamesTheOwnersZone(t *testing.T) {
+	if got := (Machine{Timezone: "Europe/Paris"}).Zone(); got != "Europe/Paris" {
+		t.Errorf("set: %q", got)
+	}
+	for target, want := range map[string]string{"/usr/share/zoneinfo/Europe/Paris": "Europe/Paris", "../usr/share/zoneinfo/Etc/UTC": "Etc/UTC",
+		"/usr/share/zoneinfo/Mars/Base": "", "/elsewhere": "", "": ""} {
+		if got := zoneOf(target); got != want {
+			t.Errorf("%q: %q, not %q", target, got, want)
+		}
+	}
+}

@@ -1,10 +1,15 @@
 package agent
 
 import (
+	"bytes"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/starknet-innovation/troupe/internal/registry"
 )
 
 func newMigrateRig(t *testing.T) *rig {
@@ -131,7 +136,7 @@ func TestOnlyThisRunsSnapshotAuthorizesRemoval(t *testing.T) {
 	aborted, _ := filepath.Glob(filepath.Join(r.agent.State, "ada", "aborted", "*"))
 	// As if killed: the attempt, with its backup receipt, is still current.
 	os.Rename(aborted[0], r.migration(""))
-	os.WriteFile(r.migration("backup.json"), []byte(`{"schema":"quiesced-backup-v3","old_id":"old","sha256":"x","workspace_sha256":"y","hermes_commit":"0123456789abcdef0123456789abcdef01234567"}`), 0o600)
+	os.WriteFile(r.migration("backup.json"), []byte(`{"schema":"quiesced-backup-v4","old_id":"old","sha256":"x","workspace_sha256":"y","hermes_commit":"0123456789abcdef0123456789abcdef01234567"}`), 0o600)
 	r.remove("calls")
 	if err := r.migrate(); err != nil {
 		t.Fatalf("%v\n%s", err, r.calls())
@@ -683,5 +688,124 @@ func TestARebuildIsAMoveUnderItsOwnName(t *testing.T) {
 	}
 	if out := r.out.String(); !strings.Contains(out, "Ada rebuild: ok") || strings.Contains(out, "upgrade") {
 		t.Fatalf("output:\n%s", out)
+	}
+}
+
+// A kit's own part of a move runs on the restored state and before the gateway; when it fails,
+// the gateway never starts and the next run goes on from there.
+func TestAKitsPartOfAMoveRunsBeforeTheGateway(t *testing.T) {
+	r := newMigrateRig(t)
+	kit, _ := filepath.Rel(r.dir, registry.KitFolder(r.data, testRef))
+	r.write(kit+"/tools/moved.py", "# kit move\n")
+	r.opts.Kit = r.readKit()
+	r.write("fail-kit-moved.py-run", "")
+	if err := r.migrate(); failureClass(err) != "moved_run_failed: planted_failure" {
+		t.Fatalf("err %v", err)
+	}
+	if strings.Contains(r.calls(), "guest systemctl enable") {
+		t.Fatalf("the gateway started:\n%s", r.calls())
+	}
+	r.remove("fail-kit-moved.py-run")
+	if err := r.migrate(); err != nil {
+		t.Fatalf("%v\n%s", err, r.calls())
+	}
+	r.order("msb workspace restore", "job kit moved.py run", "msb workspace restore", "job kit moved.py run",
+		"guest systemctl enable --now hermes-gateway.service")
+}
+
+// moveFolder runs a move's shell script with folder as the agent's home.
+func moveFolder(t *testing.T, script, folder string, in []byte) ([]byte, error) {
+	t.Helper()
+	cmd := exec.Command("sh", "-c", strings.ReplaceAll(script, "/home/agent", folder))
+	cmd.Stdin = bytes.NewReader(in)
+	var errs bytes.Buffer
+	cmd.Stderr = &errs
+	out, err := cmd.Output()
+	if err != nil {
+		err = fmt.Errorf("%w: %s", err, errs.String())
+	}
+	return out, err
+}
+
+// The archive carries the workspace and the files of the profiles' containers whole, the folders
+// and links Hermes's backup leaves out included, and only those two places are written.
+func TestTheWorkspaceArchiveCarriesTheContainersFiles(t *testing.T) {
+	for _, tool := range []string{"zstd", "mountpoint"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(tool + " is not here")
+		}
+	}
+	old, fresh := t.TempDir(), t.TempDir()
+	write := func(root, name, text string) {
+		os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0o755)
+		if err := os.WriteFile(filepath.Join(root, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(name string) string {
+		data, _ := os.ReadFile(filepath.Join(fresh, name))
+		return string(data)
+	}
+	box := ".hermes/profiles/ana/sandboxes/docker/default/"
+	write(old, "workspace/.git/HEAD", "kept")
+	write(old, box+"home/backups/a", "kept")
+	write(old, box+"workspace/.git/HEAD", "kept")
+	os.Symlink("a", filepath.Join(old, box, "home/backups/link"))
+	// Folders nobody can write to, as Go's module cache has.
+	for _, name := range []string{"workspace/mod/go.mod", box + "home/go/mod/go.mod"} {
+		write(old, name, "kept")
+		os.Chmod(filepath.Dir(filepath.Join(old, name)), 0o555)
+	}
+	t.Cleanup(func() {
+		for _, root := range []string{old, fresh} {
+			exec.Command("chmod", "-R", "u+rwX", root).Run()
+		}
+	})
+	write(old, ".hermes/profiles/ana/config.yaml", "old")
+	write(fresh, "workspace/seeded", "gone")
+	write(fresh, ".hermes/profiles/ana/config.yaml", "restored")
+	write(fresh, box+"home/partial", "gone")
+	write(fresh, ".moved.killed/workspace/a", "gone")
+	data, err := moveFolder(t, workspaceExport, old, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The second time over its own result, as a resumed move does.
+	for range 2 {
+		if _, err := moveFolder(t, workspaceRestore, fresh, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if info, err := os.Stat(filepath.Join(fresh, "workspace/mod")); err != nil || info.Mode().Perm() != 0o555 {
+		t.Errorf("mode not kept: %v %v", info, err)
+	}
+	for name, want := range map[string]string{"workspace/mod/go.mod": "kept", box + "home/go/mod/go.mod": "kept",
+		"workspace/.git/HEAD": "kept", box + "home/backups/link": "kept", box + "workspace/.git/HEAD": "kept",
+		".hermes/profiles/ana/config.yaml": "restored", "workspace/seeded": "", box + "home/partial": ""} {
+		if got := read(name); got != want {
+			t.Errorf("%s: %q, not %q", name, got, want)
+		}
+	}
+	if left, _ := filepath.Glob(filepath.Join(fresh, ".moved.*")); len(left) != 0 {
+		t.Errorf("left behind: %v", left)
+	}
+
+	// An archive that names another place, as a compromised agent's could, writes nothing there.
+	write(old, ".bashrc", "planted")
+	planted, err := exec.Command("tar", "--zstd", "-cf", "-", "-C", old, "workspace", ".bashrc").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := moveFolder(t, workspaceRestore, fresh, planted); err != nil || read(".bashrc") != "" {
+		t.Errorf("wrote outside: %v", err)
+	}
+	// An agent with no profiles moves its workspace alone.
+	exec.Command("chmod", "-R", "u+rwX", old).Run()
+	os.RemoveAll(filepath.Join(old, ".hermes"))
+	if data, err = moveFolder(t, workspaceExport, old, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := moveFolder(t, workspaceRestore, t.TempDir(), data); err != nil {
+		t.Fatal(err)
 	}
 }

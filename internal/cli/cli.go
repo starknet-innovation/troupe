@@ -81,6 +81,7 @@ var commandList = sorted(append([]entry{
 	{"update", "update troupe to its latest release", updateCommand, false},
 	{"upgrade", "move an agent onto the newest version of its kit, keeping Hermes's state and the workspace", upgradeCommand, false},
 	{"version", "print troupe's version", version, false},
+	{"whatsapp", "link an agent to WhatsApp", whatsappCommand, false},
 }, devEntries...))
 
 func sorted(entries []entry) []entry {
@@ -169,7 +170,7 @@ func subcommand(e env, name, help string, args []string, define func(*flag.FlagS
 // find none (and a delete would then report one gone that still runs). vm is the unit's own.
 func changesAgent(command string) bool {
 	switch command, _, _ := strings.Cut(command, " "); command {
-	case "create", "start", "stop", "restart", "drain", "reset", "resize", "upgrade", "rebuild", "delete", "secret", "reseed", "chat":
+	case "create", "start", "stop", "restart", "drain", "reset", "resize", "upgrade", "rebuild", "delete", "secret", "reseed", "chat", "whatsapp":
 		return true
 	}
 	return false

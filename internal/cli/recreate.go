@@ -195,15 +195,26 @@ func runRecreate(e env, name string, create bool, mode budgetMode) int {
 		o.Create = create
 		return a.Recreate(e.ctx, o)
 	})
-	if code != 0 || !create {
+	if code != 0 {
 		return code
 	}
-	// A new agent ends with one model turn, so its user knows it works.
 	a, err := lifecycleAgent(e, command, name, true)
 	if err != nil {
 		return fail(e, err)
 	}
-	return a.Report(a.SelfTest(e.ctx))
+	whatsapp := hasWhatsApp(e, name)
+	if !create {
+		if whatsapp {
+			notLinked(a)
+		}
+		return 0
+	}
+	// A new agent ends with one model turn, so its user knows it works, and then with the one
+	// step that needs its user's phone.
+	if code := a.Report(a.SelfTest(e.ctx)); code != 0 || !whatsapp {
+		return code
+	}
+	return linkWhatsApp(e, a)
 }
 
 // runTransaction reads the agent's kit and secrets, checks the machine's budget (every
@@ -232,7 +243,7 @@ func runTransaction(e env, command, name string, mode budgetMode, run func(*agen
 		return fail(e, err)
 	}
 	machine, _ := config.LoadMachine()
-	err = run(a, agent.RecreateOptions{Kit: kit, Secrets: store, Units: unitsCurrent, CollectorTimer: machine.CollectorTimer})
+	err = run(a, agent.RecreateOptions{Kit: kit, Secrets: store, Units: unitsCurrent, CollectorTimer: machine.CollectorTimer, Timezone: machine.Zone()})
 	var f secret.Failure
 	if errors.As(err, &f) {
 		err = agent.Failure{Step: command, Class: f.Class}

@@ -36,6 +36,7 @@ type Kit struct {
 	Slack        *SlackKit
 	SeedCheck    *guest.File // the kit's tools/seed-check.py, sent as kit/seed-check.py
 	Setup        *guest.File // the kit's tools/setup.py
+	Moved        *guest.File // the kit's tools/moved.py
 }
 
 // SlackKit is the agent's Slack workspace (its slack.env) and this machine's boundary channels. The agent's
@@ -103,7 +104,7 @@ func ReadKit(reg registry.Registry, agent string) (*Kit, error) {
 	if err := k.checkSeeds(reg); err != nil {
 		return nil, err
 	}
-	for name, slot := range map[string]**guest.File{"seed-check.py": &k.SeedCheck, "setup.py": &k.Setup} {
+	for name, slot := range map[string]**guest.File{"seed-check.py": &k.SeedCheck, "setup.py": &k.Setup, "moved.py": &k.Moved} {
 		data, err := os.ReadFile(filepath.Join(k.Base, "tools", name))
 		if errors.Is(err, os.ErrNotExist) {
 			continue

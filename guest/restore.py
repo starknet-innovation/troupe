@@ -90,6 +90,16 @@ def set_workspace(config_path, workspace):
     os.replace(temporary, config_path)
 
 
+def remove(folder):
+    """Deletes a folder, also one that holds folders nobody can write to (Go's module cache)."""
+    folder.chmod(0o700)
+    for path, names, _ in os.walk(folder):
+        for name in names:
+            if not (inner := Path(path, name)).is_symlink():
+                inner.chmod(0o700)
+    shutil.rmtree(folder)
+
+
 def restore(path=None, home=HOME, user_home=USER_HOME, workspace=WORKSPACE, migrate=None, commit=None):
     path = path or archive.RESTORE
     from gateway.status import get_running_pid
@@ -112,7 +122,7 @@ def restore(path=None, home=HOME, user_home=USER_HOME, workspace=WORKSPACE, migr
             if child.name in kept and child.is_dir() and not child.is_symlink():
                 continue
             if child.is_dir() and not child.is_symlink():
-                shutil.rmtree(child)
+                remove(child)
             else:
                 child.unlink()
         extract(source, planned)

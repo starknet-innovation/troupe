@@ -30,9 +30,9 @@ func TestHelpListsOnlyUserCommands(t *testing.T) {
 	for _, m := range listed {
 		names = append(names, m[1])
 	}
-	want := "chat config create delete doctor rebuild reset resize restart secret start stop update upgrade version"
+	want := "chat config create delete doctor rebuild reset resize restart secret start stop update upgrade version whatsapp"
 	if devBuild {
-		want = "agents budget chat config create delete doctor harvest kit rebuild reseed reset resize restart secret start stop update upgrade version"
+		want = "agents budget chat config create delete doctor harvest kit rebuild reseed reset resize restart secret start stop update upgrade version whatsapp"
 	}
 	if got := strings.Join(names, " "); got != want {
 		t.Fatalf("listed: %s", got)

@@ -90,19 +90,78 @@ const (
 	remoteRestore = "/home/agent/.local/state/hermes-replacement-state.zip"
 )
 
-// The workspace travels as a tar stream; project files are never unpacked on the host.
+// The workspace travels as a tar stream, with the files of the containers that Hermes profiles work
+// in (profiles/NAME/sandboxes): Hermes's own backup leaves out links and folders with names such as
+// .git and backups. Project files are never unpacked on the host.
 const (
-	workspaceExport  = `set -eu; test -d /home/agent/workspace; tar --zstd -cpf - -C /home/agent/workspace .`
-	workspaceCheck   = `set -eu; tar --zstd -tf - >/dev/null`
+	// ownSandboxes stops the profiles' containers, so that nothing writes during the backup (Hermes
+	// starts them again by itself), and hands their files, which are root's, to the agent's user, who
+	// takes the backup. Hermes gives the files in its own record back to root when a container next
+	// mounts them: git and ssh refuse files that are another user's. A ZIP holds no date before 1980.
+	ownSandboxes = `set -eu
+if command -v docker >/dev/null; then
+  running=$(docker ps -q --filter label=hermes-agent=1)
+  if [ -n "$running" ]; then docker stop $running >/dev/null; fi
+fi
+cd /home/agent/.hermes
+for box in profiles/*/sandboxes/docker/*; do
+  for place in home:/root workspace:/workspace; do
+    folder=$box/${place%%:*}
+    if [ -d "$folder" ] && [ ! -L "$folder" ]; then
+      find "$folder" -xdev -type f ! -newermt 1980-01-02 -exec touch -- {} +
+      find "$folder" -xdev -mindepth 1 '(' -type f -o -type d -o -type l ')' -user root -printf "${place#*:}/%P\0" |
+        runuser -u agent -- sh -c 'cat >> "$1"' sh "$box/.hermes-owner-handback"
+    fi
+  done
+done
+for folder in profiles/*/sandboxes; do
+  if [ -d "$folder" ] && [ ! -L "$folder" ]; then chown -R -h agent:agent "$folder"; fi
+done`
+	workspaceExport = `set -eu
+cd /home/agent
+test -d workspace
+set -- workspace
+for folder in .hermes/profiles/*/sandboxes; do
+  if [ -d "$folder" ] && [ ! -L "$folder" ]; then set -- "$@" "$folder"; fi
+done
+tar --zstd -cpf - -- "$@"`
+	workspaceCheck = `set -eu; tar --zstd -tf - >/dev/null`
+	// Unpacked aside, then only those two places are moved from there. Project files may hold folders
+	// nobody can write to (Go's module cache), which can be neither deleted nor moved as they are.
 	workspaceRestore = `set -eu
 cd /home/agent
-target=/home/agent/workspace
-test ! -L "$target"
-! mountpoint -q "$target"
-mkdir -p "$target"
+clear() {
+  for old in "$@"; do
+    if [ -d "$old" ] && [ ! -L "$old" ]; then find "$old" -type d ! -perm -700 -exec chmod u+rwx {} \;; fi
+    rm -rf -- "$old"
+  done
+}
+test ! -L workspace
+if mountpoint -q workspace; then exit 1; fi
+clear .moved.*
+from=$(mktemp -d .moved.XXXXXX)
+trap 'clear "$from"' EXIT
+tar --zstd -xpf - --no-same-owner -C "$from"
+test -d "$from/workspace"
+chmod u+rwx "$from/workspace"
+mkdir -p workspace
 # A shell may already have this folder as its working directory: keep its inode.
-find "$target" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-tar --zstd -xpf - --no-same-owner -C "$target"`
+find workspace -type d ! -perm -700 -exec chmod u+rwx {} \;
+find workspace -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+find "$from/workspace" -mindepth 1 -maxdepth 1 -type d ! -perm -200 -exec sh -ec '
+  mode=$(stat -c %a "$1")
+  chmod u+w "$1"
+  mv -t workspace -- "$1"
+  chmod "$mode" "workspace/${1##*/}"' sh {} \;
+find "$from/workspace" -mindepth 1 -maxdepth 1 -exec mv -t workspace -- {} +
+for folder in "$from"/.hermes/profiles/*/sandboxes; do
+  if [ -d "$folder" ]; then
+    target=${folder#"$from"/}
+    test -d "${target%/sandboxes}"
+    clear "$target"
+    mv -- "$folder" "$target"
+  fi
+done`
 )
 
 type backupReceipt struct {
@@ -130,7 +189,7 @@ type liveReceipt struct {
 // newer version first) and keeps its state: a quiesced native backup and a workspace archive
 // of the old VM, taken with the gateway stopped and the VM up; its removal (authorized only by
 // this run's own backup); a new VM; Hermes brought up to the preserved commit; the state and
-// workspace restored; Slack set up; and the gateway started. One model turn through the moved
+// workspace restored; Slack and the kit's own pieces (tools/moved.py) set up; and the gateway started. One model turn through the moved
 // agent then proves it works. The quiesced pre-move pair stays with the receipts as the restore
 // point. Every step leaves a receipt; an interrupted run resumes. A failure before removal sets
 // the attempt aside and starts the old gateway again when this run stopped it; after removal
@@ -395,6 +454,9 @@ func (r *recreation) backup(ctx context.Context) error {
 	if err := r.guestStopped(ctx, "backup"); err != nil {
 		return err
 	}
+	if _, err := r.guestRoot(ctx, 10*time.Minute, "sh", "-c", ownSandboxes); err != nil {
+		return r.orInterrupted(ctx, Failure{"backup", "container_files_not_handed_over"})
+	}
 	archive, workspace := r.t.file("state.zip"), r.t.file("workspace.tar.zst")
 	commit, err := r.nativeBackup(ctx, archive, "backup")
 	if err != nil {
@@ -414,7 +476,7 @@ func (r *recreation) backup(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := writeReceipt(r.t.file("backup.json"), backupReceipt{Schema: "quiesced-backup-v3", CreatedAt: now(),
+	if err := writeReceipt(r.t.file("backup.json"), backupReceipt{Schema: "quiesced-backup-v4", CreatedAt: now(),
 		OldID: r.pre.OldID, SHA256: stateSHA, WorkspaceSHA256: workspaceSHA, HermesCommit: commit}); err != nil {
 		return err
 	}
@@ -625,7 +687,7 @@ func fileSHA(path string) (string, error) {
 // verifyArchives proves both archives are this transaction's, unchanged and intact.
 func (r *recreation) verifyArchives() error {
 	var b backupReceipt
-	if !readReceipt(r.t.file("backup.json"), &b) || b.OldID != r.pre.OldID || b.Schema != "quiesced-backup-v3" ||
+	if !readReceipt(r.t.file("backup.json"), &b) || b.OldID != r.pre.OldID || b.Schema != "quiesced-backup-v4" ||
 		!commitPattern.MatchString(b.HermesCommit) {
 		return Failure{"backup", "backup_receipt_missing"}
 	}
@@ -765,6 +827,12 @@ func (r *recreation) restoreState(ctx context.Context) error {
 	if r.o.Kit.Slack != nil {
 		r.note("Setting up Slack and checking its permission boundary")
 		if err := r.slackSetup(ctx); err != nil {
+			return err
+		}
+	}
+	if r.o.Kit.Moved != nil {
+		r.note("Finishing the kit's own part of the move")
+		if err := r.kitTool(ctx, "restore", r.o.Kit.Moved, "run", nil); err != nil {
 			return err
 		}
 	}

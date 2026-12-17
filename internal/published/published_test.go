@@ -624,3 +624,13 @@ func TestOtherNotFoundFailuresAreNotAMissingKit(t *testing.T) {
 		}
 	}
 }
+
+func TestAKitNamesTheProfileChatOpens(t *testing.T) {
+	for profile, right := range map[string]bool{"admin": true, "": true, "-p": false, "../x": false, "Admin": false} {
+		dir := t.TempDir()
+		os.WriteFile(filepath.Join(dir, "defaults.json"), []byte(`{"cpus":1,"memory_gib":1,"root_gib":1,"docker_gib":0,"chat_profile":"`+profile+`"}`), 0o600)
+		if d, err := ReadDefaults(dir); (err == nil) != right || right && d.ChatProfile != profile {
+			t.Errorf("%q: %v %v", profile, d, err)
+		}
+	}
+}

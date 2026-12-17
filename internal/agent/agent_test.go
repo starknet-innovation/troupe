@@ -185,7 +185,7 @@ case "$1" in
     shift; tty=
     while :; do case "$1" in --workdir|--user) shift 2 ;; --tty) tty=1; shift ;; *) break ;; esac; done
     name=$1; shift 2
-    if [ -n "$tty" ]; then log "msb $all"; exit 0; fi
+    if [ -n "$tty" ]; then log "msb $all"; [ ! -f "$d/fail-tty" ]; exit; fi
     if [ "$(status "$name")" != Running ]; then
       keys=
       while read -r var hosts; do

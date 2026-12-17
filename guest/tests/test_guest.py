@@ -656,6 +656,14 @@ class Restore(unittest.TestCase):
             restore.restore(path=self.archive, home=self.home, user_home=self.user, workspace=str(self.workspace),
                             migrate=lambda: None, commit='c' * 40)
 
+    def test_a_second_run_replaces_folders_nobody_can_write_to(self):
+        inner = self.home / 'profiles/ana/sandboxes/docker/default/home/go/mod'
+        inner.mkdir(parents=True)
+        (inner / 'go.mod').write_text('old')
+        inner.chmod(0o555)
+        self.restore({'memories/MEMORY.md': b'remembered'})
+        self.assertFalse((self.home / 'profiles').exists())
+
     def test_state_replaces_the_seeded_home(self):
         import yaml
         self.restore({'memories/MEMORY.md': b'remembered', 'gateway.pid': b'99', '_external/workspace/notes.md': b'note',

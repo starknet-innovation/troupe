@@ -32,7 +32,8 @@ are listed in `embed_dev.go` (the rest in `embed.go`).
 troupe kit label examples/kit
 ```
 
-- `troupe/defaults.json`: the default sizes (`cpus`, `memory_gib`, `root_gib`, `docker_gib`).
+- `troupe/defaults.json`: the default sizes (`cpus`, `memory_gib`, `root_gib`, `docker_gib`)
+  and, optional, `chat_profile`: the Hermes profile `troupe chat` opens instead of the default one.
 - `troupe/services.json`: the keys an agent of the type takes, in prompt order. Each service
   has a `name`, the `prompt` and `help` `create` shows, `required`, `slack` (true for the two
   Slack tokens), `env` (the variable the agent reads the key from, which holds a placeholder in
@@ -47,13 +48,22 @@ each agent's VM image from it by laying the agent's seeds over the kit's, and no
 
 ## A kit's own steps
 
-A kit may add its own steps to `create` and `reset`, which troupe runs inside the VM on
-Hermes's Python with the agent's composed seeds beside them:
+A kit may add its own steps, which troupe runs inside the VM on Hermes's Python, the first three
+with the agent's composed seeds beside them:
 
 - `tools/seed-check.py validate|check`: the kit's seed rules, run in the current VM before any
   downtime when it is running (validate, which only catches honest mistakes: the old VM is the
   agent's) and in the new VM before the first start (check, the one that counts);
-- `tools/setup.py run`: setup before the first start, such as scheduled jobs.
+- `tools/setup.py run`: setup before the first start of a `create` or `reset`, such as scheduled jobs.
+  `TROUPE_REQUEST` names a JSON file with the agent's ID (`agent`) and the owner's time zone
+  (`timezone`, an IANA name, empty when this machine names none);
+- `tools/moved.py run`: in an `upgrade` or `rebuild`, after the state is restored in the new VM and before
+  the gateway starts, for what a backup does not carry (Hermes's leaves out links). A failure stops
+  the move there, and the next run repeats it;
+- `tools/whatsapp-link.py`: links the agent to WhatsApp on the operator's terminal, run from the
+  image at the end of `create` and by `troupe whatsapp link`. It may stop the gateway while it works
+  and starts it again; a nonzero exit means not linked, and troupe then starts the gateway itself
+  (a closed terminal kills the tool in the VM outright).
 
 The VM's image is built into the host's build cache while the old VM still runs, so one that
 does not build stops a reset before anything is removed. A resumed reset enables the gateway again

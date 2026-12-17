@@ -138,7 +138,7 @@ func TestAScratchMicrosandboxHomeIsRefusedByEveryCommandOnAnAgent(t *testing.T) 
 	t.Setenv("TROUPE_MSB_HOME", t.TempDir())
 	for _, args := range [][]string{{"create", "hermes", "--name", "joan"}, {"start", "jane"}, {"stop", "jane"}, {"restart", "jane"}, {"drain", "jane"},
 		{"reset", "jane", "--yes"}, {"resize", "jane", "--cpu", "2"}, {"secret", "set", "jane", "model"}, {"upgrade", "jane"},
-		{"rebuild", "jane"}, {"delete", "jane"}, {"chat", "jane"}} {
+		{"rebuild", "jane"}, {"delete", "jane"}, {"chat", "jane"}, {"whatsapp", "link", "jane"}} {
 		if code, _, errs := run(args...); code != 2 || !strings.Contains(errs, "unset TROUPE_MSB_HOME") {
 			t.Fatalf("%v: exit %d: %s", args, code, errs)
 		}
@@ -261,7 +261,7 @@ func TestDeleteAsksForTheNameAsShown(t *testing.T) {
 
 func TestResetAndChatNeedAKnownAgent(t *testing.T) {
 	home(t)
-	for _, args := range [][]string{{"reset", "nobody"}, {"chat", "nobody"}} {
+	for _, args := range [][]string{{"reset", "nobody"}, {"chat", "nobody"}, {"whatsapp", "link", "nobody"}} {
 		if code, _, errs := run(args...); code == 0 || !strings.Contains(errs, "nobody") {
 			t.Fatalf("%v: exit %d: %s", args, code, errs)
 		}

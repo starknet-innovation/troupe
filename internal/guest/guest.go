@@ -101,26 +101,45 @@ func archive(request []byte, extra []File) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// findPython sets python to the interpreter Hermes itself uses, "" when PM's answer names none.
+// Arguments: the image's Python, then Hermes's folder; both are shifted away.
+const findPython = `python=$("$1" -I -c 'import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from pm.environments import project_python
+print(project_python(Path(sys.argv[1])))' "$2" 2>/dev/null) || python=
+shift 2
+if [ ! -f "$python" ] || [ ! -x "$python" ]; then python=; fi
+`
+
 // runScript unpacks the job files from stdin into a fresh private folder, runs the job on the
 // interpreter Hermes itself uses and removes the folder; the job's exit status is the
 // script's. Arguments: the image's Python, Hermes's folder, then the job and its arguments.
-// An answer from PM that names no interpreter fails the call.
 const runScript = `set -eu
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 tar -x -C "$dir"
-hermes=$2
-python=$("$1" -I -c 'import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from pm.environments import project_python
-print(project_python(Path(sys.argv[1])))' "$hermes" 2>/dev/null) || python=
-shift 2
-if [ -z "$python" ] || [ ! -f "$python" ] || [ ! -x "$python" ]; then
+` + findPython + `if [ -z "$python" ]; then
   echo '{"status": "failed", "class": "hermes_python_unknown"}'
   exit 1
 fi
 "$python" -B "$dir" "$@"`
+
+// toolScript runs one of the kit's tools from the agent's image on the operator's terminal.
+const toolScript = `set -eu
+` + findPython + `if [ -z "$python" ]; then
+  echo "Hermes's Python was not found" >&2
+  exit 1
+fi
+exec "$python" -B "$1"`
+
+// KitTools is where a kit's image keeps its tools.
+const KitTools = "/usr/share/troupe/tools/"
+
+// Tool is the command that runs one of the kit's tools in the VM, for a terminal.
+func Tool(name string) []string {
+	return []string{"sh", "-c", toolScript, "sh", Python, Hermes, KitTools + name}
+}
 
 // Hermes is Hermes's source folder in every agent VM; jobs run from it, as Hermes's own
 // tools do.

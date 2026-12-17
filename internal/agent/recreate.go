@@ -30,6 +30,8 @@ type RecreateOptions struct {
 	// CollectorTimer is a host timer whose job execs into VMs, stopped for the whole run and
 	// started again after ("": none).
 	CollectorTimer string
+	// Timezone is the owner's, by its IANA name, for the kit's setup ("": unknown).
+	Timezone string
 }
 
 // transaction is one recreate's receipts, kept across interrupted runs.
@@ -651,7 +653,7 @@ func (r *recreation) initialize(ctx context.Context) error {
 	}
 	if r.o.Kit.Setup != nil {
 		if err := r.step(ctx, "setup", func(ctx context.Context) error {
-			request, _ := json.Marshal(map[string]string{"agent": r.Name})
+			request, _ := json.Marshal(map[string]string{"agent": r.Name, "timezone": r.o.Timezone})
 			return r.kitTool(ctx, "setup", r.o.Kit.Setup, "run", request)
 		}); err != nil {
 			return err

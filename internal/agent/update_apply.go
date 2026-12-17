@@ -164,7 +164,6 @@ func (a *Agent) PlanUpdate(ctx context.Context, seeds Seeds, kind Kind) (*Plan, 
 		}
 		plan.Changes = append(plan.Changes, change)
 		if kind == Skills {
-			skillFile := it.root + "/SKILL.md"
 			switch {
 			case change.Action == "add":
 				plan.AddedSkills = append(plan.AddedSkills, it.name)
@@ -172,9 +171,15 @@ func (a *Agent) PlanUpdate(ctx context.Context, seeds Seeds, kind Kind) (*Plan, 
 			case change.Action == "delete":
 				plan.RemovedSkills = append(plan.RemovedSkills, it.name)
 				plan.Restart = true
-			case frontmatter(current[skillFile]) != frontmatter(it.seed[skillFile]):
-				// Hermes caches skill names and descriptions per process.
-				plan.Restart = true
+			default:
+				// Hermes caches skill names and descriptions per process. An item may be a folder of skills.
+				for _, files := range []map[string][]byte{current, it.seed} {
+					for rel := range files {
+						if path.Base(rel) == "SKILL.md" && frontmatter(current[rel]) != frontmatter(it.seed[rel]) {
+							plan.Restart = true
+						}
+					}
+				}
 			}
 		}
 		if kind == Soul {

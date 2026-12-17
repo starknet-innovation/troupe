@@ -323,13 +323,19 @@ func unpack(stream io.Reader, dir string) error {
 	}
 }
 
-// Defaults are a kit's default sizes (defaults.json).
+// Defaults are a kit's default sizes, and the profile troupe chat opens when that is not
+// Hermes's default one (defaults.json).
 type Defaults struct {
 	CPUs      int `json:"cpus"`
 	MemoryGiB int `json:"memory_gib"`
 	RootGiB   int `json:"root_gib"`
 	DockerGiB int `json:"docker_gib"`
+	// ChatProfile is a Hermes profile of the kit's; "": the default one.
+	ChatProfile string `json:"chat_profile,omitempty"`
 }
+
+// profileName is the form Hermes gives a profile's name.
+var profileName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 // ReadDefaults reads a kit folder's defaults.json.
 func ReadDefaults(folder string) (Defaults, error) {
@@ -356,7 +362,8 @@ const (
 
 func (d Defaults) check() error {
 	if d.CPUs < 1 || d.MemoryGiB < 1 || d.RootGiB < 1 || d.DockerGiB < 0 ||
-		d.CPUs > MaxCPUs || d.MemoryGiB > MaxMemoryGiB || d.RootGiB > MaxDiskGiB || d.DockerGiB > MaxDiskGiB {
+		d.CPUs > MaxCPUs || d.MemoryGiB > MaxMemoryGiB || d.RootGiB > MaxDiskGiB || d.DockerGiB > MaxDiskGiB ||
+		d.ChatProfile != "" && !profileName.MatchString(d.ChatProfile) {
 		return errors.New("malformed defaults")
 	}
 	return nil

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/starknet-innovation/troupe/internal/guest"
 	"github.com/starknet-innovation/troupe/internal/msb"
 	"github.com/starknet-innovation/troupe/internal/progress"
 )
@@ -208,20 +209,53 @@ func Printable(text string) string {
 	return b.String()
 }
 
-// Chat opens Hermes's own chat in the running agent's VM, attached to the operator's terminal.
-// Unlike every other exec, its bytes reach the terminal raw: it is the operator's own session
-// with the agent. A stopped agent is refused, because msb exec would boot its VM behind troupe.
-func (a *Agent) Chat(ctx context.Context, stdin, stdout, stderr *os.File) error {
+// Terminal is the operator's terminal, for a session in the agent's VM.
+type Terminal struct{ In, Out, Err *os.File }
+
+// attach runs a command in the running agent's VM on the operator's terminal. Unlike every other
+// exec, its bytes reach the terminal raw: it is the operator's own session with the agent. A
+// stopped agent is refused, because msb exec would boot its VM behind troupe.
+func (a *Agent) attach(ctx context.Context, step string, ended error, t Terminal, command []string) error {
 	records, err := a.Runner.Inventory(ctx)
 	if err != nil {
-		return Failure{"chat", "inventory_unreadable"}
+		return Failure{step, "inventory_unreadable"}
 	}
 	if records[a.Name].Status != "running" || !UnitUp(a.Name) {
-		return Failure{"chat", "not_running; start it first: troupe start " + a.Name}
+		return Failure{step, "not_running; start it first: troupe start " + a.Name}
 	}
-	g := msb.Guest{Name: a.Name, Workdir: "/home/agent/workspace", Command: []string{"/home/agent/.local/bin/hermes", "--tui"}}
-	if err := a.Runner.Attach(ctx, g, stdin, stdout, stderr); err != nil {
-		return Failure{"chat", "chat_ended_with_an_error"}
+	g := msb.Guest{Name: a.Name, Workdir: "/home/agent/workspace", Command: command}
+	if err := a.Runner.Attach(ctx, g, t.In, t.Out, t.Err); err != nil {
+		return ended
 	}
 	return nil
+}
+
+// Chat opens Hermes's own chat with the agent, in the profile its kit names ("": the default one).
+func (a *Agent) Chat(ctx context.Context, profile string, t Terminal) error {
+	command := []string{"/home/agent/.local/bin/hermes"}
+	if profile != "" {
+		command = append(command, "-p", profile)
+	}
+	return a.attach(ctx, "chat", Failure{"chat", "chat_ended_with_an_error"}, t, append(command, "--tui"))
+}
+
+// WhatsAppTool is the kit tool that links an agent to WhatsApp; a kit without it has none.
+const WhatsAppTool = "whatsapp-link.py"
+
+// ErrNotLinked: the steps ended, or were stopped, before the agent was linked.
+var ErrNotLinked = errors.New("not linked")
+
+// LinkWhatsApp runs the kit's own steps that link the agent to WhatsApp, on the operator's terminal.
+// They stop the gateway meanwhile; when they end early it is started here, since a closed terminal
+// kills them in the VM with no chance to do it themselves.
+func (a *Agent) LinkWhatsApp(ctx context.Context, t Terminal) error {
+	err := a.attach(ctx, "whatsapp", ErrNotLinked, t, guest.Tool(WhatsAppTool))
+	if errors.Is(err, ErrNotLinked) {
+		quiet := *a
+		quiet.Runner.Detached = true
+		if quiet.gatewayStart(context.Background()) != nil {
+			return Failure{"whatsapp", "not_linked, and gateway_start_failed; run: troupe start " + a.Name}
+		}
+	}
+	return err
 }

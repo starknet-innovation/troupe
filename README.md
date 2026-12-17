@@ -81,10 +81,10 @@ give, after the reserves the budget keeps (2 GiB of memory for the host,
 host for one agent, `--cpu max --memory max --storage max --docker max` gives it everything; with
 both disks at `max`, the free disk is split in the kit's ratio of root to Docker disk. A `max` that
 leaves a disk under 10 GiB, or less than 1 CPU or 1 GiB, is refused. `--soul FILE` replaces its
-default SOUL. Every `create` ends with a self-test: one message through the agent's own Hermes
+default SOUL. `create` then runs a self-test: one message through the agent's own Hermes
 and model provider, judged on transport only (the configured model completed a turn), with the
 reply shown. A failure names the likely cause (the key, the network, the provider); the agent
-stays created.
+stays created. For a kit that uses WhatsApp, it goes straight on to linking it.
 
 **Names.** `--name` is the name people read, kept as typed ("Mr. Doyle"): troupe uses it in the
 agent's SOUL, its Slack app and its progress lines, and records it in `agent.json`. Every
@@ -113,6 +113,12 @@ workspace its bot token belongs to, learned and pinned at its first Slack setup.
 slack-boundary-public C…` and `slack-boundary-private`), which the agent must be unable to read
 or post in; unset, no boundary is checked. A kit's `env` file starts the agent's `.env`.
 
+**WhatsApp.** A type whose kit carries the steps to link WhatsApp (`tools/whatsapp-link.py`, such as
+`concierge`) runs them at the end of `create`, on your terminal: the kit says what to do on the phone
+and shows the QR code. Stopped with Ctrl+C or by closing the terminal, they leave an agent that works
+and is on no WhatsApp yet. `troupe whatsapp link ID` runs them again: then, when WhatsApp drops the link, after a
+`reset` (which erases it), or to change the agent's admin. `upgrade` and `rebuild` keep the link.
+
 **Kit settings.** A kit may also declare settings in its label: values that are not keys,
 which `create` asks for before the keys, shown as typed, each after the kit's line on what it is.
 Every one is optional (Enter leaves it empty), and an answer must have the form the kit declares.
@@ -135,7 +141,8 @@ Day to day:
 
 | Command | What it does |
 |---|---|
-| `troupe chat NAME` | Talks to a running agent from this terminal: Hermes's own chat in its VM. It works with or without Slack. |
+| `troupe chat NAME` | Talks to a running agent from this terminal: Hermes's own chat in its VM, with the profile its kit names (Hermes's default one unless it names another). It works with or without Slack. |
+| `troupe whatsapp link NAME` | Links a running agent to WhatsApp on this terminal, or links it again, for a kit that uses it. |
 | `troupe start NAME`, `troupe stop NAME` | Starts the agent's VM and keeps it starting at boot; lets the agent finish its work, then stops its VM and keeps it stopped. |
 | `troupe restart NAME` | Restarts the gateway inside the VM once the agent's work is done, and waits until it is back. The VM keeps running. |
 | `troupe reset NAME [--check]` | Factory reset after you confirm: the agent starts fresh from the kit version it is pinned to (the one it was created from, or upgraded to), keeping itself and its keys. `--check` only proves a reset would pass its preflight. |
@@ -144,7 +151,7 @@ Day to day:
 | `troupe rebuild NAME` | Moves the agent into a new VM on the kit version it already has, keeping the same as `upgrade`. For a VM that is damaged but still boots. It finishes an upgrade that stopped partway too. |
 | `troupe resize NAME [--cpu N\|max] [--memory GiB\|max] [--storage GiB\|max]` | Changes the agent's CPUs, memory or root disk in place: the same VM, with both disks and everything on them. `max` is as for `create`, with the agent's own VM not counted against it. The root disk can only grow. The Docker disk keeps the size it was created with: `msb` cannot resize it. |
 
-`reset` and `delete` ask you to confirm, then for sudo before any work; `chat` needs no sudo.
+`reset` and `delete` ask you to confirm, then for sudo before any work; `chat` and `whatsapp link` need no sudo.
 
 ### The resource budget
 
@@ -200,9 +207,9 @@ the target of an `upgrade`.
 one from its kit and seeds, with its keys declared again, sets up Slack and its kit, and starts it.
 `troupe upgrade NAME` moves the agent into a new VM from the newer kit and keeps its state: a
 quiesced Hermes backup and a workspace archive of the old VM, its removal (authorized only by
-that backup), the new VM, the state and workspace restored, then one model turn through the
+that backup), the new VM, the state and workspace restored, the kit's own part of the move if it has one, then one model turn through the
 moved agent proves it works; nothing asks you after sudo and the keys. Only Hermes's state and
-`/home/agent/workspace` move: the Docker disk (images, volumes, build cache) and everything else
+`/home/agent/workspace` move (with the files of the containers that Hermes profiles work in, whole): the Docker disk (images, volumes, build cache) and everything else
 on the root disk (packages installed there, files outside the workspace) start empty. The
 quiesced backup stays with the receipts as the restore point. `troupe rebuild NAME` is the same
 move onto the version the agent already has. Each step of these leaves a receipt, so an
@@ -271,16 +278,16 @@ answers, files, logs, names. troupe holds these lines:
   Archives from a VM are only hashed and stored on the host. They
   are checked and unpacked inside a VM, with the same parser the restore uses.
 - Every stream from a VM is size-capped and never writes into a free-space reserve. Every
-  wait has a deadline, except for you: a prompt (sudo's included) and `troupe chat` last until
+  wait has a deadline, except for you: a prompt (sudo's included), `troupe chat` and `troupe whatsapp link` last until
   you end them.
 - `msb exec` boots a stopped VM, so troupe asks `msb` first and runs nothing in a VM that is not
   running. Every `msb` call gets a short list of variables, never the environment troupe was
   run with: a key exported in your shell cannot reach a VM.
 - VM text reaches a terminal or a log only escaped. Secrets travel only on stdin, or in the
   environment of the one host tool that uses them, never in arguments, logs or output.
-- `troupe chat` is the one exception to escaping: it is the operator's own session with the
-  agent, like `msb exec --tty`, so the chat's bytes reach the terminal raw. It runs only for an
-  agent that is already running.
+- `troupe chat` and `troupe whatsapp link` (also as the last step of `create`) are the exceptions to
+  escaping: they are the operator's own session with the agent, like `msb exec --tty`, so their bytes
+  reach the terminal raw. They run only for an agent that is already running.
 - **Keys never enter the VM.** `msb` takes each key from the environment of the one command
   that starts the VM (`troupe vm start`, which decrypts them for that command only) and keeps
   it in the VM's host process, which runs as the host user, for as long as the VM runs. The

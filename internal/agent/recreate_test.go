@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1014,15 +1015,17 @@ func TestAnInterruptedDeleteFinishesWhenRunAgain(t *testing.T) {
 
 func TestChatAttachesHermesToTheTerminalOfARunningAgent(t *testing.T) {
 	r := newRig(t)
-	if err := r.agent.Chat(context.Background(), os.Stdin, os.Stdout, os.Stderr); err != nil {
-		t.Fatalf("%v\n%s", err, r.calls())
-	}
-	if !r.has("msb exec --workdir /home/agent/workspace --tty ada -- /home/agent/.local/bin/hermes --tui") {
-		t.Fatalf("calls:\n%s", r.calls())
+	for profile, want := range map[string]string{"": "hermes --tui", "admin": "hermes -p admin --tui"} {
+		if err := r.agent.Chat(context.Background(), profile, Terminal{os.Stdin, os.Stdout, os.Stderr}); err != nil {
+			t.Fatalf("%v\n%s", err, r.calls())
+		}
+		if !r.has("msb exec --workdir /home/agent/workspace --tty ada -- /home/agent/.local/bin/" + want) {
+			t.Fatalf("calls:\n%s", r.calls())
+		}
 	}
 }
 
-func TestChatRefusesAStoppedAgent(t *testing.T) {
+func TestAStoppedAgentIsNeverBootedByATerminal(t *testing.T) {
 	for name, prepare := range map[string]func(r *rig){
 		"vm stopped":   func(r *rig) { r.vms("ada old Stopped") },
 		"unit stopped": func(r *rig) { r.write("unit-hermes-vm@ada.service", "inactive\n") },
@@ -1031,9 +1034,11 @@ func TestChatRefusesAStoppedAgent(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t)
 			prepare(r)
-			err := r.agent.Chat(context.Background(), os.Stdin, os.Stdout, os.Stderr)
-			if err == nil || !strings.Contains(err.Error(), "start it first: troupe start ada") {
-				t.Fatalf("err %v", err)
+			terminal := Terminal{os.Stdin, os.Stdout, os.Stderr}
+			for _, err := range []error{r.agent.Chat(context.Background(), "", terminal), r.agent.LinkWhatsApp(context.Background(), terminal)} {
+				if err == nil || !strings.Contains(err.Error(), "start it first: troupe start ada") {
+					t.Fatalf("err %v", err)
+				}
 			}
 			if strings.Contains(r.calls(), "exec") {
 				t.Fatal("opened a chat that would boot the VM behind troupe")
@@ -1104,4 +1109,33 @@ func TestAnAgentsFirstSlackSetupPinsItsWorkspace(t *testing.T) {
 	if err := r.run(); failureClass(err) != "slack_workspace_not_recorded" {
 		t.Fatalf("err %v", err)
 	}
+}
+
+// The kit's setup learns the owner's time zone with the agent's name.
+func TestTheSetupRequestCarriesTheTimeZone(t *testing.T) {
+	r := newRig(t)
+	r.opts.Timezone = "Europe/Paris"
+	if err := r.run(); err != nil {
+		t.Fatalf("%v\n%s", err, r.calls())
+	}
+	if sent := r.read("sent-kit-setup.py-run"); !strings.Contains(sent, `{"agent":"ada","timezone":"Europe/Paris"}`) {
+		t.Fatal("the request lacks the time zone")
+	}
+}
+
+// The link runs the tool of the kit's image on Hermes's own Python, on the operator's terminal.
+func TestLinkWhatsAppRunsTheKitsTool(t *testing.T) {
+	r := newRig(t)
+	if err := r.agent.LinkWhatsApp(context.Background(), Terminal{os.Stdin, os.Stdout, os.Stderr}); err != nil {
+		t.Fatalf("%v\n%s", err, r.calls())
+	}
+	if calls := r.calls(); !strings.Contains(calls, "--tty ada -- sh -c") || !strings.Contains(calls, "/usr/bin/python3 /opt/hermes /usr/share/troupe/tools/whatsapp-link.py") {
+		t.Fatalf("calls:\n%s", r.calls())
+	}
+	// Ended early, it leaves the gateway running whatever became of the tool.
+	r.write("fail-tty", "")
+	if err := r.agent.LinkWhatsApp(context.Background(), Terminal{os.Stdin, os.Stdout, os.Stderr}); !errors.Is(err, ErrNotLinked) {
+		t.Fatalf("err %v", err)
+	}
+	r.order("whatsapp-link.py", "guest systemctl enable --now hermes-gateway.service")
 }

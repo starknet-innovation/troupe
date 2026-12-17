@@ -225,6 +225,25 @@ func (m Machine) Location() *time.Location {
 	return time.Local
 }
 
+// Zone is the IANA name of the owner's zone, for an agent's own settings: the timezone setting,
+// else the host's; "" when the host does not name one.
+func (m Machine) Zone() string {
+	if m.Timezone != "" {
+		return m.Timezone
+	}
+	target, _ := os.Readlink("/etc/localtime")
+	return zoneOf(target)
+}
+
+// zoneOf is the zone a host's /etc/localtime link names, or "".
+func zoneOf(target string) string {
+	_, name, _ := strings.Cut(target, "/zoneinfo/")
+	if _, err := time.LoadLocation(name); err != nil {
+		return ""
+	}
+	return name
+}
+
 // Get returns a setting's stored text and whether it is set.
 func Get(key string) (string, bool, error) {
 	if _, err := lookup(key); err != nil {
