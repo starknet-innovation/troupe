@@ -67,6 +67,7 @@ func home(t *testing.T) (string, string) {
 		"case \"$1\" in\n  ls) cat \"$d/ls.json\" 2>/dev/null || echo '[]' ;;\n"+
 		"  inspect) cat \"$d/inspect-$2.json\" 2>/dev/null || exit 1 ;;\nesac\n"), 0o755)
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("TROUPE_MSB", filepath.Join(bin, "msb"))
 	// The machine is ready, unless a test says otherwise.
 	saved := machineCheck
 	machineCheck = func() []doctor.Line { return nil }

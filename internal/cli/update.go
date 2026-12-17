@@ -56,8 +56,8 @@ var updateHelp = help.Render(help.Command{
 	Summary: "Update troupe to its latest release.",
 	Usage:   []string{"update"},
 	Notes: []string{
-		"Runs that release's own installer: it checks the download against the release's checksums, puts the old troupe back on any failure, and asks for sudo only when troupe's systemd units changed.",
-		"Running agents are not touched; they use the new troupe from their next command.",
+		"Runs that release's own installer: it checks the download against the release's checksums, downloads the microsandbox it needs, puts the old troupe back on any failure, and asks for sudo only when troupe's systemd units changed.",
+		"Running agents are not touched; they use the new troupe from their next command, and a new microsandbox from their next start.",
 		"troupe doctor says when a newer release is out.",
 	},
 })

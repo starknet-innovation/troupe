@@ -128,7 +128,7 @@ func TestMissingSoftwareWarns(t *testing.T) {
 	}
 	h := ready(t)
 	h.LookPath = func(string) (string, error) { return "", errors.New("not found") }
-	if got := levels(Check(h)); got["sudo"] != Warn || got["msb"] != Warn {
+	if got := levels(Check(h)); got["sudo"] != Warn || got["msb"] != OK {
 		t.Fatalf("no sudo, no msb: %v", got)
 	}
 	h = ready(t)

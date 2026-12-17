@@ -161,10 +161,11 @@ func drainCommand(e env, args []string) int {
 
 var vmHelp = help.Render(help.Command{
 	Summary: "Start or stop an agent's VM (its unit's ExecStart and ExecStop).",
-	Usage:   []string{"vm start AGENT", "vm stop AGENT"},
+	Usage:   []string{"vm start AGENT", "vm stop AGENT", "vm fetch"},
 	Commands: []help.Row{
 		{Name: "start AGENT", Desc: "Read the agent's keys and start its VM with them."},
 		{Name: "stop AGENT", Desc: "Stop the gateway in the VM, then shut the VM down."},
+		{Name: "fetch", Desc: "Download the microsandbox this troupe runs VMs on, when it is not here (the installer runs it)."},
 	},
 	Args:  []help.Arg{{Name: "AGENT", Desc: "The agent whose VM starts or stops."}},
 	Notes: []string{"systemd runs these as the host user; use troupe start and troupe stop yourself."},
@@ -176,8 +177,14 @@ func vmCommand(e env, args []string) int {
 		fmt.Fprint(e.out, vmHelp)
 		return 0
 	}
+	if len(args) == 1 && args[0] == "fetch" {
+		if err := msb.Ensure(e.ctx); err != nil {
+			return fail(e, err)
+		}
+		return 0
+	}
 	if len(args) == 0 || (args[0] != "start" && args[0] != "stop") {
-		return usageError(e, vmHelp, "vm needs the start or stop subcommand")
+		return usageError(e, vmHelp, "vm needs the start, stop or fetch subcommand")
 	}
 	rest, code, ok := subcommand(e, "vm "+args[0], vmHelp, args[1:], nil)
 	if !ok {
@@ -194,9 +201,9 @@ func vmCommand(e env, args []string) int {
 	if args[0] == "stop" {
 		return a.Report(a.VMStop(e.ctx))
 	}
-	// msb first: a unit that cannot find it must not read the keys at every retry.
-	if !msb.Installed() {
-		return fail(e, errors.New("msb is not on PATH or in ~/.local/bin"))
+	// msb first: a unit that cannot have it must not read the keys at every retry.
+	if err := msb.Ensure(e.ctx); err != nil {
+		return fail(e, err)
 	}
 	store, err := agentStore(e, rest[0])
 	if err != nil {

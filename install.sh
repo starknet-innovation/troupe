@@ -1,11 +1,12 @@
 #!/bin/sh
-# troupe's installer: puts troupe in ~/.local/bin, checks this machine with troupe doctor, and
-# installs troupe's systemd unit, hermes-vm@.service, which runs each agent's VM (and removes the
-# one earlier versions used, hermes-gateway@.service). Refuses a machine that cannot host agents;
-# on any failure or interruption the troupe binary that was there before is put back (a unit
-# already written stays, and a later run finishes it).
+# troupe's installer: puts troupe in ~/.local/bin, checks this machine with troupe doctor, has
+# troupe download the microsandbox it needs, and installs troupe's systemd unit,
+# hermes-vm@.service, which runs each agent's VM (and removes the one earlier versions used,
+# hermes-gateway@.service). Refuses a machine that cannot host agents; on any failure or
+# interruption the troupe binary that was there before is put back (a unit already written stays,
+# and a later run finishes it).
 #
-#   sh install.sh                          the latest release (once troupe is published)
+#   sh install.sh                          the latest release
 #   TROUPE_BINARY=PATH sh install.sh       a troupe binary built here
 #
 # TROUPE_RELEASE overrides where releases are downloaded from (troupe-linux-amd64 and SHA256SUMS).
@@ -65,7 +66,11 @@ main() {
     die "this machine cannot host agents (FAILED above)"
   fi
 
-  # 4. troupe's systemd unit, the template every agent's VM runs from, written when missing or
+  # 4. The microsandbox this troupe runs VMs on. Now, not when first needed: after an update the
+  #    first need could be an agent's stop while the machine shuts down.
+  "$target" vm fetch || die "microsandbox, which runs the agents' VMs, could not be downloaded (above)"
+
+  # 5. troupe's systemd unit, the template every agent's VM runs from, written when missing or
   #    changed. Nothing is started: an agent's own instance starts with the agent. sudo is asked
   #    for only when the unit must change, or when the retired one, whose commands troupe no
   #    longer has, is still there. Any other unit is not troupe's to touch.
@@ -86,12 +91,8 @@ main() {
     "$target" doctor > "$work/doctor" 2>&1 || true
   fi
   finished=1
-  # microsandbox runs the VMs. troupe installs none: without it, create refuses.
-  if ! command -v msb > /dev/null 2>&1 && [ ! -x "$HOME/.local/bin/msb" ]; then
-    say "microsandbox (msb) was not found: install it in $bin_dir or on your PATH before troupe create"
-  fi
 
-  # 5. What is left for the user, and the next step.
+  # 6. What is left for the user, and the next step.
   grep 'ACTION' "$work/doctor" || true
   case ":$PATH:" in
     *":$bin_dir:"*) ;;

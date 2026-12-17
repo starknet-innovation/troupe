@@ -17,7 +17,7 @@ var doctorHelp = help.Render(help.Command{
 	Notes: []string{
 		"Fails without the hardware: an x86_64 CPU and KVM. Room for an agent is create's to check, against its kit's sizes.",
 		"Says how keys are kept: sealed by a TPM 2.0, else the host key only (systemd-creds, systemd 256+), else plain files.",
-		"Asks for your action on software: systemd, Docker buildx, microsandbox (msb), sudo, troupe's unit.",
+		"Asks for your action on software: systemd, Docker buildx, sudo, troupe's unit. troupe brings microsandbox (msb) itself.",
 		"Whether msb leaves TLS alone for hosts no key is for is checked at create, in the new VM: nothing shows it without one.",
 		"Exit 1 on any failure. create runs the same checks first.",
 	},

@@ -3,13 +3,18 @@ package msb
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -282,21 +287,105 @@ func TestKeyedCallKeepsKeysOffDiskAndOutOfTheLogAndOtherCalls(t *testing.T) {
 	}
 }
 
-func TestProgramFallsBackToTheUsersOwnBuild(t *testing.T) {
-	home := t.TempDir()
+// serve stands in for the two places the pinned files come from: msb is a script, and fetched counts the requests.
+func serve(t *testing.T) (home string, fetched *atomic.Int32, body map[string][]byte) {
+	t.Helper()
+	home = t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("PATH", t.TempDir())
-	if Installed() {
-		t.Fatal("msb found where there is none")
+	t.Setenv("TROUPE_MSB", "")
+	t.Setenv("TROUPE_MSB_HOME", "")
+	body, fetched = map[string][]byte{"/msb": []byte("#!/bin/sh\necho \"[$*]\"\n"), "/kernel": []byte("kernel")}, new(atomic.Int32)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetched.Add(1)
+		w.Write(body[r.URL.Path])
+	}))
+	saved := pinned
+	t.Cleanup(func() { pinned = saved; server.Close() })
+	sum := func(path string) string { s := sha256.Sum256(body[path]); return hex.EncodeToString(s[:]) }
+	pinned = []file{{Name: "msb", URL: server.URL + "/msb", SHA256: sum("/msb"), Mode: 0o755},
+		{Name: "libkrunfw.so.1", URL: server.URL + "/kernel", SHA256: sum("/kernel"), Mode: 0o644}}
+	return home, fetched, body
+}
+
+// The first call downloads the pinned msb, whatever msb the machine has; later ones do not.
+func TestTheFirstCallDownloadsTroupesOwnMsb(t *testing.T) {
+	home, fetched, _ := serve(t)
+	other := t.TempDir()
+	os.WriteFile(filepath.Join(other, "msb"), []byte("#!/bin/sh\necho other\n"), 0o755)
+	t.Setenv("PATH", other+":"+os.Getenv("PATH"))
+	r := Runner{Log: filepath.Join(t.TempDir(), "log")}
+	for range 2 {
+		if out, err := r.Output(context.Background(), Call{Args: []string{"ls"}}); err != nil || string(out) != "[ls]\n" {
+			t.Fatalf("%q %v", out, err)
+		}
 	}
-	own := filepath.Join(home, ".local", "bin", "msb")
-	os.MkdirAll(filepath.Dir(own), 0o700)
-	if err := os.WriteFile(own, []byte("#!/bin/sh\n"), 0o755); err != nil {
+	if fetched.Load() != 2 {
+		t.Fatalf("%d downloads, want each file once", fetched.Load())
+	}
+	dir := filepath.Join(home, ".local", "share", "troupe", "msb")
+	if data, _ := os.ReadFile(filepath.Join(dir, "current", "libkrunfw.so.1")); string(data) != "kernel" {
+		t.Fatalf("kernel library %q", data)
+	}
+	// Another troupe's build was in use: current follows this one's again.
+	os.Remove(filepath.Join(dir, "current"))
+	os.Symlink("0.0.0-1", filepath.Join(dir, "current"))
+	if err := Ensure(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	// A unit's PATH has no ~/.local/bin: the user's own build is still found.
-	if !Installed() || (Runner{}).Program() != own || (Runner{Binary: "/x"}).Program() != "/x" {
-		t.Fatalf("program %s", (Runner{}).Program())
+	if to, _ := os.Readlink(filepath.Join(dir, "current")); to != Build {
+		t.Fatalf("current is %s", to)
+	}
+}
+
+// A build that lost a file is downloaded again.
+func TestADamagedBuildIsReplaced(t *testing.T) {
+	home, _, _ := serve(t)
+	for _, name := range []string{"msb", "libkrunfw.so.1"} {
+		if err := Ensure(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		os.Remove(filepath.Join(home, ".local", "share", "troupe", "msb", Build, name))
+		if err := Ensure(context.Background()); err != nil || !installed() {
+			t.Fatalf("without %s: %v", name, err)
+		}
+	}
+}
+
+// A file that is not the pinned one, or cut short, installs nothing and leaves nothing.
+func TestABadDownloadLeavesNothing(t *testing.T) {
+	for path, bad := range map[string]func([]byte) []byte{
+		"/msb":    func(b []byte) []byte { return b[:len(b)-5] },
+		"/kernel": func(b []byte) []byte { return append(b, '!') },
+	} {
+		home, _, body := serve(t)
+		good := body[path]
+		body[path] = bad(append([]byte{}, good...))
+		if err := Ensure(context.Background()); err == nil || installed() {
+			t.Fatalf("%s: installed (%v)", path, err)
+		}
+		if left, _ := os.ReadDir(filepath.Join(home, ".local", "share", "troupe", "msb")); len(left) != 0 {
+			t.Fatalf("%s: left %v", path, left)
+		}
+		body[path] = good
+		if err := Ensure(context.Background()); err != nil || !installed() {
+			t.Fatalf("%s: the next try: %v", path, err)
+		}
+	}
+}
+
+func TestTwoDownloadsAtOnceBothWork(t *testing.T) {
+	home, _, _ := serve(t)
+	errs := make(chan error, 4)
+	for range cap(errs) {
+		go func() { errs <- Ensure(context.Background()) }()
+	}
+	for range cap(errs) {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+	if left, _ := os.ReadDir(filepath.Join(home, ".local", "share", "troupe", "msb")); !installed() || len(left) != 2 {
+		t.Fatalf("left %v", left)
 	}
 }
 

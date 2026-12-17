@@ -20,9 +20,10 @@ case "$1" in
     case "$FAKE_DOCTOR" in
       slow) sleep 1 ;;
       fail) echo "This machine kvm: FAILED. /dev/kvm is not usable."; exit 1 ;;
-      warn) echo "This machine msb: ACTION. microsandbox (msb) was not found." ;;
+      warn) echo "This machine docker: ACTION. Docker does not answer." ;;
       *) echo "This machine kvm: ok." ;;
     esac ;;
+  vm) [ "$2" = fetch ] && [ "$FAKE_FETCH" != fail ] ;;
   units) [ "$FAKE_RENDER" = fail ] && { echo "troupe: render failed" >&2; exit 1; }; printf '%s %s\n' "$UNIT_TEXT" "$3" ;;
 esac
 `
@@ -49,8 +50,6 @@ func newInstaller(t *testing.T) *installer {
 		"[ \"$1\" = -n ] && { [ -n \"$FAKE_NOPASSWD\" ]; exit; }\n"+
 		"[ \"$1\" = -v ] && { [ \"$FAKE_VERIFY\" != fail ]; exit; }\nexec \"$@\"\n", 0o755)
 	i.write(filepath.Join(i.bin, "systemctl"), "#!/bin/sh\necho \"systemctl $*\" >> \"$(dirname \"$0\")/calls\"\n", 0o755)
-	// msb is on the PATH unless a test removes it.
-	i.write(filepath.Join(i.bin, "msb"), "#!/bin/sh\n", 0o755)
 	i.write(filepath.Join(i.bin, "id"), "#!/bin/sh\necho \"${FAKE_UID:-1000}\"\n", 0o755)
 	i.write(filepath.Join(i.bin, "uname"), "#!/bin/sh\n[ \"$1\" = -m ] && { echo \"${FAKE_ARCH:-x86_64}\"; exit 0; }\necho Linux\n", 0o755)
 	i.env = []string{"HOME=" + i.home, "PATH=" + i.bin + ":/usr/bin:/bin", "TROUPE_UNIT_DIR=" + i.units,
@@ -99,9 +98,6 @@ func TestInstallPutsTroupeInPlaceAndItsUnit(t *testing.T) {
 	if !strings.Contains(i.calls(), "systemctl daemon-reload") || strings.Contains(i.calls(), "enable") || strings.Contains(i.calls(), "start") {
 		t.Fatalf("calls:\n%s", i.calls())
 	}
-	if strings.Contains(out, "msb was not found") {
-		t.Fatalf("msb is on the PATH:\n%s", out)
-	}
 	// Run again with the same unit: nothing to install, so no sudo.
 	os.Remove(filepath.Join(i.bin, "calls"))
 	if code, out := i.run(); code != 0 || i.calls() != "" {
@@ -143,23 +139,6 @@ func TestPasswordlessSudoIsNeverVerified(t *testing.T) {
 	}
 }
 
-// Without msb troupe is installed all the same, with its unit, and the user is told: create
-// refuses until msb is there.
-func TestWithoutMsbTheUserIsTold(t *testing.T) {
-	i := newInstaller(t)
-	os.Remove(filepath.Join(i.bin, "msb"))
-	code, out := i.run("FAKE_DOCTOR=warn")
-	if code != 0 || i.installed() != fakeTroupe || !strings.Contains(out, "microsandbox (msb) was not found: install it") ||
-		!strings.Contains(out, "msb: ACTION") {
-		t.Fatalf("exit %d:\n%s", code, out)
-	}
-	// msb in the user's own ~/.local/bin counts, as troupe finds it there.
-	i.write(filepath.Join(i.home, ".local/bin/msb"), "#!/bin/sh\n", 0o755)
-	if code, out := i.run(); code != 0 || strings.Contains(out, "was not found: install it") {
-		t.Fatalf("exit %d:\n%s", code, out)
-	}
-}
-
 // Over an existing troupe the installer says what it replaced; "Next: troupe create" is for a
 // first install only (troupe update runs this installer).
 func TestReplacingATroupeSaysWhatItReplaced(t *testing.T) {
@@ -181,7 +160,7 @@ func TestReplacingATroupeSaysWhatItReplaced(t *testing.T) {
 
 func TestInstallShowsWhatIsLeftToDo(t *testing.T) {
 	i := newInstaller(t)
-	if code, out := i.run("FAKE_DOCTOR=warn"); code != 0 || !strings.Contains(out, "msb: ACTION. microsandbox (msb) was not found.") {
+	if code, out := i.run("FAKE_DOCTOR=warn"); code != 0 || !strings.Contains(out, "docker: ACTION. Docker does not answer.") {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
 }
@@ -234,6 +213,10 @@ func TestAFailedStepPutsTheOldTroupeBackAndIsRetried(t *testing.T) {
 	i.write(filepath.Join(i.home, ".local/bin/troupe"), "the old troupe\n", 0o755)
 	if code, out := i.run("FAKE_RENDER=fail"); code == 0 || i.installed() != "the old troupe\n" {
 		t.Fatalf("render failed: exit %d, installed %q:\n%s", code, i.installed(), out)
+	}
+	// So does a microsandbox that cannot be downloaded: an updated troupe always has its own.
+	if code, out := i.run("FAKE_FETCH=fail"); code == 0 || i.installed() != "the old troupe\n" || !strings.Contains(out, "could not be downloaded") {
+		t.Fatalf("fetch failed: exit %d, installed %q:\n%s", code, i.installed(), out)
 	}
 	// The next run, with a troupe that renders, installs it.
 	if code, out := i.run(); code != 0 || i.installed() != fakeTroupe || !strings.Contains(i.calls(), "sudo install") {

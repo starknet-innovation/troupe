@@ -70,6 +70,14 @@ does not build stops a reset before anything is removed. A resumed reset enables
 before starting it, so a `troupe stop` between attempts never leaves a finished agent off at
 boot.
 
+## The microsandbox troupe runs on
+
+`internal/msb/pin.go` pins it: the version, and the address and checksum of each file. To adopt
+another, publish its build on [the fork](https://github.com/barretodavid/microsandbox) first (its
+`FORK.md` says how; it changes nothing for anybody yet), change the whole pin here, and build troupe:
+your own machine then runs it, so it is tested before a troupe release brings it to others.
+`TROUPE_MSB=PATH` with [the live test](#the-live-test) tries a build that is not published.
+
 ## Releasing
 
 The recipe (first release: v0.1.0):
@@ -80,8 +88,14 @@ CGO_ENABLED=0 go build -trimpath -o troupe-linux-amd64 ./cmd/troupe   # the rele
 sha256sum troupe-linux-amd64 > SHA256SUMS
 ```
 
-then a GitHub release for the tag with both files, which `install.sh` downloads from
-`releases/latest/download`. A binary built at a clean tag says `troupe X.Y.Z`; one built
+then a GitHub release for the tag with three files: `install.sh` (the tag's own),
+`troupe-linux-amd64` and `SHA256SUMS`. The documented install command takes all of them from
+`releases/latest/download`, so an installer never meets another release's troupe. Before publishing,
+run the installer on those very files on a clean machine or container
+(`TROUPE_RELEASE=file:///path/to/them sh install.sh`). Never replace a published file, and publish
+troupe before a kit that needs it.
+
+A binary built at a clean tag says `troupe X.Y.Z`; one built
 anywhere else says its commit. Build it from a plain clone at the tag (`git clone --branch vX.Y.Z`),
 not a `git worktree`: there Go records no version, and the binary says `troupe unknown`.
 

@@ -8,11 +8,11 @@ maintaining agent kits: [docs/development.md](docs/development.md).
 
 ## Install
 
-On Linux (x86_64, with KVM), with Docker and `msb` installed (on `PATH` or in `~/.local/bin`),
-one command installs the latest release:
+On Linux (x86_64, with KVM and glibc 2.28 or newer), with Docker installed, one command installs
+the latest release:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/starknet-innovation/troupe/main/install.sh | sh
+curl -fsSL https://github.com/starknet-innovation/troupe/releases/latest/download/install.sh | sh
 ```
 
 A troupe you built ([Build](#build)) installs the same way, from a checkout:
@@ -22,16 +22,24 @@ TROUPE_BINARY=/path/to/troupe sh install.sh
 ```
 
 Run it as the user who will own the agents, not root. The installer puts troupe in
-`~/.local/bin`, runs `troupe doctor`, and installs troupe's one systemd unit,
+`~/.local/bin`, runs `troupe doctor`, has troupe download its microsandbox, and installs troupe's one systemd unit,
 `hermes-vm@.service` (each agent's VM), asking for sudo only when it is missing or changed. It
 also removes the unit of earlier versions, `hermes-gateway@.service`, and no other. A machine
 that fails the doctor, or any failure or interruption, leaves the troupe binary that was there
 before. A downloaded release is checked against the release's `SHA256SUMS`, which
 catches a corrupted download; it comes from the same place as the binary.
 
+**The microsandbox troupe brings.** troupe downloads the one version of `msb` it was made for to
+`~/.local/share/troupe/msb`, checked against checksums inside troupe: the installer has it do so, and a
+troupe you built does it when it first needs it. It is a build of
+[our fork](https://github.com/barretodavid/microsandbox), with a patch that lets a VM reach hosts
+without `msb` inspecting their TLS ([upstream's issue](https://github.com/superradcompany/microsandbox/issues/2349),
+[why troupe needs it](#security-model)), under microsandbox's own license (Apache 2.0). A microsandbox
+you installed yourself is neither used nor touched.
+
 To update troupe later, run `troupe update`: it runs the latest release's own installer, as above, and
 does nothing when troupe is already the latest. It asks for sudo first. Running agents keep
-running; a changed unit applies from each agent's next start. `troupe doctor` says
+running; a changed unit, or a new `msb`, applies from each agent's next start. `troupe doctor` says
 when a newer release is out. `troupe update` replaces the installed troupe (`~/.local/bin/troupe`),
 so it refuses when run from anywhere else.
 
@@ -46,7 +54,7 @@ stops it):
 | Keys | how keys will be kept, strongest available ([key protection](#key-protection)) | noted below a TPM; `create` asks |
 | Software | systemd (one older than 259, the version troupe is tested on, is noted) | asks for your action |
 | Software | Docker with buildx | asks for your action |
-| Software | `msb`, with its version. Whether it inspects TLS only for the hosts a key is for cannot be told without a VM: `create` checks it in the new VM | asks for your action |
+| Software | `msb`: its version, or that troupe will download it. Whether it inspects TLS only for the hosts a key is for cannot be told without a VM: `create` checks it in the new VM | asks for your action only if it does not run |
 | Software | sudo | asks for your action |
 | Software | troupe's systemd unit installed and current | asks for your action (run the installer again); an earlier version's unit still there is noted |
 | Software | troupe itself, against its latest release (a build from a checkout is not checked) | noted when a newer one is out (`troupe update`) |
@@ -58,7 +66,7 @@ troupe create hermes --name jane
 ```
 
 creates a new agent from the latest published kit of an agent type, with no kits checkout.
-troupe knows no type itself: TYPE is the name of any kit the registry holds (`hermes`, `coder` and `bouncer` in the default one), so a newly published kit is a new type with no troupe release. `troupe create TYPE --help` shows that type's sizes and what it asks for, read from the registry without pulling the kit. Room for the agent is checked here, against its kit's sizes, before any key is asked.
+troupe knows no type itself: TYPE is the name of any kit the registry holds (`hermes`, `coder`, `bouncer` and `concierge` in the default one), so a newly published kit is a new type with no troupe release. `troupe create TYPE --help` shows that type's sizes and what it asks for, read from the registry without pulling the kit. Room for the agent is checked here, against its kit's sizes, before any key is asked.
 troupe pulls `REGISTRY/TYPE:latest` (the `registry` machine setting) and pins the version it
 names: the agent is built from `REGISTRY/TYPE:VERSION`, whose tag never moves, never from
 `latest`, so a later version changes it only when you run `troupe upgrade`. It reads the kit's label
@@ -350,7 +358,7 @@ and its services); troupe keeps that kit's files in `kits/TYPE-VERSION/`. Machin
 
 ## Host and guest
 
-On the host troupe needs only Linux with systemd, `msb` and sudo (to drive the agents' units),
+On the host troupe needs only Linux with systemd and sudo (to drive the agents' units),
 ideally `systemd-creds` with a TPM for keys ([key protection](#key-protection)), and the docker
 CLI with buildx to pull a kit and build an agent's VM image; it never runs Python there. Inside
 each VM it installs its guest jobs (`guest/`) and runs them on Hermes's own Python, because they

@@ -166,14 +166,15 @@ func docker(h Host) Line {
 
 var msbVersion = regexp.MustCompile(`([0-9]+)\.([0-9]+)\.([0-9]+)`)
 
-// microsandbox is msb, which runs the agents' VMs: found, and its version. Whether this msb
+// microsandbox is msb, which runs the agents' VMs: troupe's own, downloaded by the first command
+// that needs it, and its version. Whether this msb
 // lets a VM reach hosts without inspecting their TLS (--tls-bypass '*', which troupe's network
 // policy needs) cannot be told without a VM: create proves it in the new VM, before the agent
 // starts.
 func microsandbox(h Host) Line {
 	path, err := h.LookPath(h.Msb)
 	if err != nil {
-		return Line{"msb", Warn, "microsandbox (msb) was not found: install it at ~/.local/bin/msb or on the PATH"}
+		return Line{"msb", OK, "troupe downloads microsandbox " + msb.Version + " when it first needs it"}
 	}
 	out, err := h.Run(path, "--version")
 	m := msbVersion.FindString(out)

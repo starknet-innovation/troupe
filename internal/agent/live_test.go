@@ -96,10 +96,6 @@ func TestLive(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	os.Remove(filepath.Join(bin, "msb"))
-	if err := os.Symlink(msb.Program(), filepath.Join(bin, "msb")); err != nil {
-		t.Fatal(err)
-	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))

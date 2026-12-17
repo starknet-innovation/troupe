@@ -387,7 +387,7 @@ func (r *recreation) scope(ctx context.Context) error {
 	case err != nil || result["status"] != "passed":
 		return Failure{"creation", "tls_scope_unproven; the VM could not reach " + scopeHost}
 	case strings.EqualFold(strings.TrimSpace(issuer), "microsandbox"):
-		return Failure{"creation", "msb_inspects_every_host; this msb lacks the catch-all TLS bypass (see the README)"}
+		return Failure{"creation", "msb_inspects_every_host; this msb lacks the catch-all TLS bypass that troupe's own has"}
 	}
 	return nil
 }

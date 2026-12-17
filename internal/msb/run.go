@@ -63,7 +63,7 @@ var ErrTooLarge = errors.New("msb output larger than allowed")
 // ErrTimeout means msb did not finish before its deadline.
 var ErrTimeout = errors.New("msb timed out")
 
-// Program is the executable the runner calls: Binary when set, else this machine's msb.
+// Program is the executable the runner calls: Binary when set, else troupe's own msb.
 func (r Runner) Program() string {
 	if r.Binary != "" {
 		return r.Binary
@@ -71,25 +71,13 @@ func (r Runner) Program() string {
 	return Program()
 }
 
-// Program is msb: the one on PATH, else the user's own ~/.local/bin/msb, where a build
-// installed without root lives and which a systemd unit's PATH does not include.
-func Program() string {
-	if found, err := exec.LookPath("msb"); err == nil {
-		return found
+// ready makes sure the msb the runner calls is there, downloading troupe's own when it is not:
+// every call passes here, so no command has to think of it.
+func (r Runner) ready(ctx context.Context) error {
+	if r.Binary != "" {
+		return nil
 	}
-	if home, err := os.UserHomeDir(); err == nil {
-		own := filepath.Join(home, ".local", "bin", "msb")
-		if info, err := os.Stat(own); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
-			return own
-		}
-	}
-	return "msb"
-}
-
-// Installed reports whether msb can be run at all.
-func Installed() bool {
-	_, err := exec.LookPath(Program())
-	return err == nil
+	return Ensure(ctx)
 }
 
 // Home is where troupe keeps microsandbox's state (VM disks, the image cache), apart from any
@@ -221,6 +209,10 @@ func (r Runner) Output(ctx context.Context, call Call) ([]byte, error) {
 	defer log.Close()
 	fmt.Fprintf(log, "$ msb %q\n", call.Args)
 	if err := ensureHome(); err != nil {
+		fmt.Fprintf(log, "not run: %v\n", err)
+		return nil, err
+	}
+	if err := r.ready(ctx); err != nil {
 		fmt.Fprintf(log, "not run: %v\n", err)
 		return nil, err
 	}

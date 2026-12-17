@@ -296,6 +296,7 @@ func newMachine(t *testing.T) *machine {
 		os.Chmod(filepath.Join(bin, name), 0o755)
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("TROUPE_MSB", filepath.Join(bin, "msb"))
 	t.Setenv("HOME", filepath.Join(m.dir, "home"))
 	t.Setenv("XDG_STATE_HOME", "")
 	t.Setenv("TROUPE_MSB_HOME", filepath.Join(m.dir, "msb-home"))
