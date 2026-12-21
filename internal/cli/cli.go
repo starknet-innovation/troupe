@@ -152,7 +152,7 @@ func subcommand(e env, name, help string, args []string, define func(*flag.FlagS
 				fmt.Fprint(e.out, help)
 				return nil, 0, false
 			}
-			fmt.Fprintf(e.err, "troupe %s: %v\n\n%s", name, err, help)
+			fmt.Fprintf(e.err, "troupe %s: %v\n\n%s", name, err, usageOf(help))
 			return nil, 2, false
 		}
 		args = set.Args()
@@ -198,10 +198,22 @@ func helpRequested(args []string) bool {
 	return len(args) > 0 && (args[0] == "--help" || args[0] == "-help" || args[0] == "-h")
 }
 
-// usageError prints the command's help to stderr and returns the usage exit code.
+// usageError prints the error and how the command is called to stderr, and returns the usage
+// exit code.
 func usageError(e env, help, format string, a ...any) int {
-	fmt.Fprintf(e.err, "troupe: "+format+"\n\n%s", append(a, help)...)
+	fmt.Fprintf(e.err, "troupe: "+format+"\n\n%s", append(a, usageOf(help))...)
 	return 2
+}
+
+// usageOf is a help's usage forms and where the rest is: a mistyped command needs the forms, and
+// the whole help under the error pushes the error off the screen.
+func usageOf(help string) string {
+	_, forms, found := strings.Cut(help, "\nUsage:\n")
+	if !found {
+		return help
+	}
+	forms, _, _ = strings.Cut(forms, "\n\n")
+	return "Usage:\n" + strings.TrimRight(forms, "\n") + "\n\nAdd --help for the whole help.\n"
 }
 
 // fail prints an error and returns exit code 1. An agent troupe does not know is exit code 2,

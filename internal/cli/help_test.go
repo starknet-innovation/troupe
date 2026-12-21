@@ -199,3 +199,16 @@ func TestTypeHelpIsTheFirstPositional(t *testing.T) {
 		}
 	}
 }
+
+// A command called wrongly answers with the error, its usage forms and where the whole help is:
+// the whole help under the error would push the error off the screen.
+func TestAUsageErrorShowsTheFormsOnly(t *testing.T) {
+	home(t)
+	for _, args := range [][]string{{"show"}, {"show", "--nope"}} {
+		code, out, errs := run(args...)
+		if code != 2 || out != "" || !strings.HasSuffix(errs, "\n\nUsage:\n  troupe show AGENT [flags]\n\nAdd --help for the whole help.\n") ||
+			strings.Contains(errs, "Arguments:") {
+			t.Errorf("%v: exit %d\n%s", args, code, errs)
+		}
+	}
+}
