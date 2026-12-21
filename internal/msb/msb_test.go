@@ -409,3 +409,54 @@ func TestHomeIsAPrivateFolderOfTroupesOwn(t *testing.T) {
 		t.Fatalf("folder %v %v", info, err)
 	}
 }
+
+// Metrics reads msb's own answer, as a running VM of this build gave it (2026-12-21), and keeps
+// only what watch shows: memory in use is the limit less what the guest says is available, the
+// disk's size is used plus free.
+func TestMetricsReadsWhatMsbMeasures(t *testing.T) {
+	r := fakeMsb(t, `[ "$*" = "metrics --format json" ] && cat <<'JSON'
+[{"cpu_percent": 2.634852886199951, "cpus": 4, "disk_read_bytes": 970659840, "disk_write_bytes": 3538350080,
+  "memory_available_bytes": 5451915264, "memory_bytes": 990535680, "memory_host_resident_bytes": 3541827584,
+  "memory_limit_bytes": 6442450944, "name": "hermes-lab", "net_rx_bytes": 236740078, "net_tx_bytes": 3474918,
+  "state": "running", "timestamp": "2026-12-21T18:48:17.526+00:00", "upper_free_bytes": 52661485568,
+  "upper_host_allocated_bytes": 1612779520, "upper_used_bytes": 85524480, "uptime_secs": 148.366, "vcpu_time_ns": 107596943083}]
+JSON`)
+	got, err := r.Metrics(context.Background())
+	m := got["hermes-lab"]
+	if err != nil || len(got) != 1 || m.CPUs != 4 || m.CPU < 0.026 || m.CPU > 0.027 || m.MemoryLimit != 6442450944 ||
+		m.MemoryUsed != 6442450944-5451915264 || m.DiskUsed != 85524480 || m.DiskSize != 85524480+52661485568 || m.Uptime != 148366*time.Millisecond {
+		t.Fatalf("%+v, %v", got, err)
+	}
+}
+
+// Part of what msb reports comes from the VM, so no figure passes its limit and a figure msb
+// left out stays unknown (a size of zero), never a made up zero in use.
+func TestMetricsBoundsWhatAVMReports(t *testing.T) {
+	r := fakeMsb(t, `echo '[
+ {"name":"over","cpu_percent":99999,"cpus":2,"memory_bytes":900,"memory_available_bytes":5000,"memory_limit_bytes":1000,"uptime_secs":-5},
+ {"name":"bare","cpu_percent":-3,"cpus":-1},
+ {"name":"more","cpus":9223372036854775807,"cpu_percent":50,"memory_bytes":5000,"memory_limit_bytes":1000,
+  "upper_used_bytes":2251799813685248,"upper_free_bytes":1,"uptime_secs":1e12},
+ {"name":"","cpu_percent":1,"cpus":1}]'`)
+	got, err := r.Metrics(context.Background())
+	if err != nil || len(got) != 3 {
+		t.Fatalf("%+v, %v", got, err)
+	}
+	if m := got["more"]; m.CPUs != 4096 || m.CPU != 0.5 || m.MemoryUsed != 1000 || m.DiskSize != 0 || m.Uptime != 0 {
+		t.Errorf("more: %+v", m)
+	}
+	if m := got["over"]; m.CPU != 4 || m.MemoryUsed != 900 || m.MemoryLimit != 1000 || m.DiskSize != 0 || m.Uptime != 0 {
+		t.Errorf("over: %+v", m)
+	}
+	if m := got["bare"]; m != (Metrics{}) {
+		t.Errorf("bare: %+v", m)
+	}
+	for name, body := range map[string]string{"not an array": `echo '{}'`, "null": `echo null`, "failing": `exit 1`, "nonsense": `echo no`} {
+		if _, err := fakeMsb(t, body).Metrics(context.Background()); err == nil {
+			t.Errorf("%s: read as metrics", name)
+		}
+	}
+	if got, err := fakeMsb(t, `echo '[]'`).Metrics(context.Background()); err != nil || len(got) != 0 {
+		t.Errorf("no running VM: %v %v", got, err)
+	}
+}

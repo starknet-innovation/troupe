@@ -85,6 +85,11 @@ type vmList struct {
 }
 
 func (e env) vms() vmList {
+	// A listing only reads: it never downloads microsandbox, which a machine that has it not
+	// has no VM to list with.
+	if !msb.Present() {
+		return vmList{err: errors.New("microsandbox is not installed")}
+	}
 	// No log: a dashboard may list every few seconds, and nothing would ever clear the file.
 	listed, err := msb.Runner{Log: os.DevNull}.List(e.ctx)
 	return vmList{listed, err}
@@ -270,6 +275,33 @@ func (s shown) MarshalJSON() ([]byte, error) {
 	}{plain(s.agentRow), s.Hermes, s.Base, s.Folder, s.Services, s.NoKeys})
 }
 
+// describe is one agent as show prints it and watch draws it. vms is asked only for an agent
+// whose record can be read.
+func describe(reg registry.Registry, name string, vms func() vmList) (shown, error) {
+	rec, err := reg.Record(name)
+	if err != nil {
+		return shown{}, err
+	}
+	base := registry.KitFolder(reg.Data, rec.Reference)
+	s := shown{agentRow: row(reg, vms(), name), Base: base, Folder: filepath.Join(reg.Data, "agents", name),
+		Services: append([]string{}, rec.Services...), NoKeys: []string{}}
+	if kit, err := registry.ReadPublished(base); err == nil {
+		s.Hermes = kit.Hermes
+	}
+	if declared, err := secret.KitServices(base); err == nil {
+		has := map[string]bool{}
+		for _, service := range rec.Services {
+			has[service] = true
+		}
+		for _, d := range declared {
+			if !has[d.Name] {
+				s.NoKeys = append(s.NoKeys, d.Name)
+			}
+		}
+	}
+	return s, nil
+}
+
 func showCommand(e env, args []string) int {
 	if helpRequested(args) {
 		fmt.Fprint(e.out, showHelp)
@@ -286,32 +318,15 @@ func showCommand(e env, args []string) int {
 		return usageError(e, showHelp, "show takes one agent")
 	}
 	name, reg := rest[0], e.registry()
-	rec, err := reg.Record(name)
-	var unknown registry.UnknownAgentError
-	if err != nil && !errors.As(err, &unknown) {
-		// As list says it: the reason, without the path of the agent's folder.
-		fmt.Fprintf(e.err, "troupe: %s is damaged: %s\n", name, row(reg, vmList{}, name).Error)
-		return 1
-	}
+	s, err := describe(reg, name, e.vms)
 	if err != nil {
+		var unknown registry.UnknownAgentError
+		if !errors.As(err, &unknown) {
+			// As list says it: the reason, without the path of the agent's folder.
+			fmt.Fprintf(e.err, "troupe: %s is damaged: %s\n", name, row(reg, vmList{}, name).Error)
+			return 1
+		}
 		return fail(e, err)
-	}
-	base := registry.KitFolder(reg.Data, rec.Reference)
-	s := shown{agentRow: row(reg, e.vms(), name), Base: base, Folder: filepath.Join(reg.Data, "agents", name),
-		Services: append([]string{}, rec.Services...), NoKeys: []string{}}
-	if kit, err := registry.ReadPublished(base); err == nil {
-		s.Hermes = kit.Hermes
-	}
-	if declared, err := secret.KitServices(base); err == nil {
-		has := map[string]bool{}
-		for _, service := range rec.Services {
-			has[service] = true
-		}
-		for _, d := range declared {
-			if !has[d.Name] {
-				s.NoKeys = append(s.NoKeys, d.Name)
-			}
-		}
 	}
 	if asJSON {
 		return printJSON(e, s)

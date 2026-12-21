@@ -83,6 +83,7 @@ var commandList = sorted(append([]entry{
 	{"update", "update troupe to its latest release", updateCommand, false},
 	{"upgrade", "move an agent onto the newest version of its kit, keeping Hermes's state and the workspace", upgradeCommand, false},
 	{"version", "print troupe's version", version, false},
+	{"watch", "watch this machine's agents live, on a full screen", watchCommand, false},
 	{"whatsapp", "link an agent to WhatsApp", whatsappCommand, false},
 }, devEntries...))
 

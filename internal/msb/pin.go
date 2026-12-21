@@ -75,6 +75,10 @@ func installed() bool {
 	return true
 }
 
+// Present reports whether the msb this troupe runs is on this machine, for the commands that
+// only read and must not download it.
+func Present() bool { return os.Getenv("TROUPE_MSB") != "" || installed() }
+
 // Ensure downloads the pinned microsandbox when this machine does not have it. The files are
 // checked against the pin in a folder of their own, which is moved into place whole, so a download
 // that fails or is cut leaves nothing, and of two at once the first to finish stays.

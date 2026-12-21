@@ -65,7 +65,8 @@ func home(t *testing.T) (string, string) {
 	os.WriteFile(filepath.Join(bin, "msb"), []byte("#!/bin/sh\nd=\""+bin+"\"\necho \"msb $*\" >> \"$d/msb-calls\"\n"+
 		"[ -e \"$d/fail-$1\" ] && exit 1\n"+
 		"case \"$1\" in\n  ls) cat \"$d/ls.json\" 2>/dev/null || echo '[]' ;;\n"+
-		"  inspect) cat \"$d/inspect-$2.json\" 2>/dev/null || exit 1 ;;\nesac\n"), 0o755)
+		"  inspect) cat \"$d/inspect-$2.json\" 2>/dev/null || exit 1 ;;\n"+
+		"  metrics) cat \"$d/metrics.json\" 2>/dev/null || echo '[]' ;;\nesac\n"), 0o755)
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	t.Setenv("TROUPE_MSB", filepath.Join(bin, "msb"))
 	// The machine is ready, unless a test says otherwise.
