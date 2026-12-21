@@ -30,9 +30,9 @@ func TestHelpListsOnlyUserCommands(t *testing.T) {
 	for _, m := range listed {
 		names = append(names, m[1])
 	}
-	want := "chat config create delete doctor rebuild reset resize restart secret start stop update upgrade version whatsapp"
+	want := "chat config create delete doctor list rebuild reset resize restart secret show start stop update upgrade version whatsapp"
 	if devBuild {
-		want = "agents budget chat config create delete doctor harvest kit rebuild reseed reset resize restart secret start stop update upgrade version whatsapp"
+		want = "agents budget chat config create delete doctor harvest kit list rebuild reseed reset resize restart secret show start stop update upgrade version whatsapp"
 	}
 	if got := strings.Join(names, " "); got != want {
 		t.Fatalf("listed: %s", got)
@@ -93,7 +93,7 @@ func TestEveryHelpFitsAndDescribesItsFlags(t *testing.T) {
 	forms := [][]string{{}, {"create", "hermes"}, {"secret", "set"}, {"secret", "check"},
 		{"config", "get"}, {"units", "render"}, {"vm", "start"}, {"vm", "stop"}}
 	if devBuild {
-		forms = append(forms, []string{"agents", "list"}, []string{"agents", "show"}, []string{"reseed", "skills"}, []string{"budget", "check"}, []string{"kit", "label"})
+		forms = append(forms, []string{"agents", "slack-manifest"}, []string{"agents", "materialize"}, []string{"reseed", "skills"}, []string{"budget", "check"}, []string{"kit", "label"})
 	}
 	for _, c := range commandList {
 		forms = append(forms, []string{c.name})

@@ -149,6 +149,8 @@ Day to day:
 
 | Command | What it does |
 |---|---|
+| `troupe list [--json]` | Lists this machine's agents: whether each is running, its kit and version, its sizes and when it was created. An agent whose record or kit troupe cannot read is listed as `damaged`, with the reason. It reads troupe's records, `msb`'s list of VMs and systemd; nothing runs in a VM. |
+| `troupe show NAME [--json]` | Shows one agent: the same, plus the Hermes version its kit ships, the services it has keys for, the kit's services it has none for, and its folders. |
 | `troupe chat NAME` | Talks to a running agent from this terminal: Hermes's own chat in its VM, with the profile its kit names (Hermes's default one unless it names another). It works with or without Slack. |
 | `troupe whatsapp link NAME` | Links a running agent to WhatsApp on this terminal, or links it again, for a kit that uses it. |
 | `troupe start NAME`, `troupe stop NAME` | Starts the agent's VM and keeps it starting at boot; lets the agent finish its work, then stops its VM and keeps it stopped. |

@@ -30,6 +30,31 @@ func unitState(name string) string {
 	return answer("systemctl", "is-active", UnitPrefix+name+".service")
 }
 
+// Unit is what systemd says of an agent's host unit, read without sudo: its ActiveState (active,
+// activating, inactive, failed), its SubState (auto-restart while systemd waits to start a unit
+// that keeps failing) and whether it starts at boot. All empty when systemd does not answer.
+type Unit struct {
+	Active, Sub string
+	AtBoot      bool
+}
+
+// UnitStatus asks systemd about an agent's host unit.
+func UnitStatus(name string) Unit {
+	var u Unit
+	out := answer("systemctl", "show", "-p", "ActiveState", "-p", "SubState", "-p", "UnitFileState", UnitPrefix+name+".service")
+	for _, line := range strings.Split(out, "\n") {
+		switch key, value, _ := strings.Cut(strings.TrimSpace(line), "="); key {
+		case "ActiveState":
+			u.Active = value
+		case "SubState":
+			u.Sub = value
+		case "UnitFileState":
+			u.AtBoot = value == "enabled"
+		}
+	}
+	return u
+}
+
 // UnitUp reports whether an agent's host unit is up (active, activating or reloading): with
 // Restart=always it boots the agent's VM again within seconds even while that VM is stopped.
 func UnitUp(name string) bool {

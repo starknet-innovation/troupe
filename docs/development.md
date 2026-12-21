@@ -18,7 +18,7 @@ are listed in `embed_dev.go` (the rest in `embed.go`).
 
 | Command | What it does |
 |---|---|
-| `troupe agents list\|show\|materialize\|slack-manifest` | Lists this machine's agents, shows an agent's kit and seeds, writes its composed seed home, prints its Slack app manifest. |
+| `troupe agents materialize\|slack-manifest` | Writes an agent's composed seed home, prints its Slack app manifest. |
 | `troupe reseed skills\|scripts\|soul AGENT` | Puts seed changes into a running agent without a reset. Your seeds win: it overwrites the agent's own edits to those files and keeps each overwritten copy in its receipt. Needs a finished reset or create. |
 | `troupe kit label DIR` | Checks a kit's source folder as `create` would and prints its label: the one line of JSON its published image must carry as `org.host.troupe.kit` ([the kit's label](../README.md#the-kits-label)). It reads `DIR/troupe/` (`defaults.json`, `services.json` and, for a kit with settings, `settings.json`), `DIR/templates/env` and `DIR/slack-app-manifest.json`; a kit `create` would refuse, or a field troupe does not know, exits 1 and prints nothing. The publisher runs it before every build and passes the output to the build (`docker buildx build --label org.host.troupe.kit=…`). |
 | `troupe harvest AGENT` | Read only collection of the agent's own skill edits, before a reset, reseed or upgrade replaces them; it prints where they are and the next step (blend them into the kit by hand or with an LLM, then reseed or upgrade); an agent's seeds are its pinned kit's. |

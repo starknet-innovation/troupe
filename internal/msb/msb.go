@@ -59,16 +59,17 @@ type detail struct {
 // Inventory lists every VM by name, with its sizes and secrets. One VM msb cannot inspect (a
 // damaged record) is listed without them instead of hiding the others.
 func (r Runner) Inventory(ctx context.Context) (map[string]Record, error) {
-	records, err := r.list(ctx)
+	records, err := r.List(ctx)
 	for name, record := range records {
 		records[name] = r.inspect(ctx, record)
 	}
 	return records, err
 }
 
-// list is msb ls: every VM's name, identity and status. Anything but an array, null included, is
+// List is msb ls: every VM's name, identity and status, without the sizes and secrets Inventory
+// adds. Anything but an array, null included, is
 // unreadable, so a mismatched msb never reads as an empty machine.
-func (r Runner) list(ctx context.Context) (map[string]Record, error) {
+func (r Runner) List(ctx context.Context) (map[string]Record, error) {
 	out, err := r.Output(ctx, Call{Args: []string{"ls", "--format", "json"}, Timeout: 30 * time.Second})
 	if err != nil {
 		return nil, err

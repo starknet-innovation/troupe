@@ -50,3 +50,14 @@ func TestKitLabelPrintsTheLabelCreateReads(t *testing.T) {
 		t.Fatalf("exit %d: %s", code, errs)
 	}
 }
+
+// Listing and showing agents are list and show, in every build: agents keeps only the
+// maintainer's two.
+func TestAgentsNoLongerListsOrShows(t *testing.T) {
+	home(t)
+	for _, action := range []string{"list", "show"} {
+		if code, _, errs := run("agents", action, "--json"); code != 2 || !strings.Contains(errs, "agents "+action+" is now troupe "+action) {
+			t.Errorf("agents %s: exit %d: %s", action, code, errs)
+		}
+	}
+}

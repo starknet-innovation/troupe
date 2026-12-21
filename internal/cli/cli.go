@@ -70,11 +70,13 @@ var commandList = sorted(append([]entry{
 	{"delete", "remove an agent entirely: its VM, keys and records; the name is free again", deleteCommand, false},
 	{"drain", "let an agent finish its current work before a stop (called by stop)", drainCommand, true},
 	{"vm", "start or stop an agent's VM (its unit's ExecStart and ExecStop)", vmCommand, true},
+	{"list", "list this machine's agents: whether each runs, its kit and its sizes", listCommand, false},
 	{"rebuild", "move an agent into a new VM on the same kit version, keeping Hermes's state and the workspace", rebuildCommand, false},
 	{"reset", "factory reset: start an agent fresh from its kit, keeping it and its keys", resetCommand, false},
 	{"resize", "change an agent's CPUs, memory or root disk in place", resizeCommand, false},
 	{"restart", "restart an agent gracefully and wait until it is back", restartCommand, false},
 	{"secret", "store an agent's API keys and declare them to its VM", secretCommand, false},
+	{"show", "show one agent: whether it runs, its kit, its sizes and its services", showCommand, false},
 	{"start", "start an agent and keep it starting at boot", startCommand, false},
 	{"stop", "let an agent finish its work, then stop it and keep it stopped", stopCommand, false},
 	{"units", "render the systemd unit templates (the installer installs them)", units, true},
@@ -202,13 +204,19 @@ func usageError(e env, help, format string, a ...any) int {
 	return 2
 }
 
-// fail prints an error and returns exit code 1, or 2 for an agent troupe does not know.
+// fail prints an error and returns exit code 1. An agent troupe does not know is exit code 2,
+// and the error names the agents there are, the damaged ones too: the usual cause is a mistyped name.
 func fail(e env, err error) int {
-	fmt.Fprintf(e.err, "troupe: %v\n", err)
 	var unknown registry.UnknownAgentError
 	if errors.As(err, &unknown) {
+		known := "There are no agents yet."
+		if names, _ := listed(e.registry()); len(names) > 0 {
+			known = "Agents: " + strings.Join(names, ", ") + "."
+		}
+		fmt.Fprintf(e.err, "troupe: no agent named %s. %s\n", unknown.Agent, known)
 		return 2
 	}
+	fmt.Fprintf(e.err, "troupe: %v\n", err)
 	return 1
 }
 

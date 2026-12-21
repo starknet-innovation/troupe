@@ -164,7 +164,7 @@ var ErrNotRunning = errors.New("the VM is not running")
 // VM, outside its unit and without its keys, so every exec asks this first. (A VM that stops
 // between the two is refused by msb itself when it has a secret: its variable is not set.)
 func (r Runner) running(ctx context.Context, name string) error {
-	records, err := r.list(ctx)
+	records, err := r.List(ctx)
 	if err != nil {
 		return err
 	}
