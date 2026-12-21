@@ -68,7 +68,7 @@ func watchCommand(e env, args []string) int {
 }
 
 // snapshot is what watch draws: every agent as show describes it, the running ones with what
-// msb measures of their VMs, and the machine's free memory and disk. It asks msb for its list
+// msb measures of their VMs, and how much of the machine's CPUs, memory and disk is in use. It asks msb for its list
 // and its metrics only, with no log (it runs every few seconds), and a read that fails leaves
 // its part unknown instead of ending the screen.
 func (e env) snapshot(ctx context.Context) watch.Snapshot {
@@ -81,9 +81,15 @@ func (e env) snapshot(ctx context.Context) watch.Snapshot {
 	s.Host, _ = os.Hostname()
 	s.Host, _, _ = strings.Cut(s.Host, ".")
 	paths := budgetPaths()
-	s.MemoryFree = memoryAvailable(paths.Meminfo)
-	if host := budgetMeasure(paths); host.DiskFree > 0 {
-		s.DiskFree = uint64(host.DiskFree)
+	host := budgetMeasure(paths)
+	s.Machine.Cores, s.Machine.CPUBusy, s.Machine.CPUTotal = cpuTimes(statPath)
+	// In use is what is not available: the kernel's file cache is given back when asked for.
+	if available, ok := memoryAvailable(paths.Meminfo); ok && host.Memory > 0 && available <= uint64(host.Memory) {
+		s.Machine.MemoryUsed, s.Machine.MemorySize = uint64(host.Memory)-available, uint64(host.Memory)
+	}
+	// As df counts it: in use, of what is in use or free to a user. Root's reserve is in neither.
+	if host.DiskUsed >= 0 && host.DiskFree >= 0 && host.DiskUsed+host.DiskFree > 0 {
+		s.Machine.DiskUsed, s.Machine.DiskSize = uint64(host.DiskUsed), uint64(host.DiskUsed+host.DiskFree)
 	}
 	reg := e.registry()
 	names, _ := listed(reg)
@@ -115,18 +121,52 @@ func (e env) snapshot(ctx context.Context) watch.Snapshot {
 	return s
 }
 
-// memoryAvailable is the machine's MemAvailable in bytes, 0 when it cannot be read.
-func memoryAvailable(meminfo string) uint64 {
+// statPath is where the kernel counts the CPUs' time; tests replace it.
+var statPath = "/proc/stat"
+
+// cpuTimes is how many CPUs the kernel counts and the time they all spent busy and in all,
+// since boot, in its ticks: the first line of /proc/stat, "cpu user nice system idle iowait irq
+// softirq steal ..." (the guest times after them are already in user and nice), then one line
+// per CPU. The CPUs are counted there, not asked of the Go runtime, which counts only those
+// this process may run on while the times are every CPU's. Zeros when it cannot be read.
+func cpuTimes(path string) (cores int, busy, total uint64) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, 0, 0
+	}
+	lines := strings.Split(string(data), "\n")
+	fields := strings.Fields(lines[0])
+	if len(fields) < 9 || fields[0] != "cpu" {
+		return 0, 0, 0
+	}
+	var times [8]uint64
+	for i := range times {
+		if times[i], err = strconv.ParseUint(fields[i+1], 10, 64); err != nil || times[i] > 1<<56 {
+			return 0, 0, 0
+		}
+		total += times[i]
+	}
+	for _, line := range lines[1:] {
+		if strings.HasPrefix(line, "cpu") {
+			cores++
+		}
+	}
+	return cores, total - times[3] - times[4], total
+}
+
+// memoryAvailable is the machine's MemAvailable in bytes, and whether it could be read: a
+// machine out of memory reports zero, which is not the same as no answer.
+func memoryAvailable(meminfo string) (uint64, bool) {
 	file, err := os.Open(meminfo)
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	defer file.Close()
 	for scanner := bufio.NewScanner(file); scanner.Scan(); {
 		if fields := strings.Fields(scanner.Text()); len(fields) >= 2 && fields[0] == "MemAvailable:" {
-			kb, _ := strconv.ParseUint(fields[1], 10, 64)
-			return kb << 10
+			kb, err := strconv.ParseUint(fields[1], 10, 54)
+			return kb << 10, err == nil
 		}
 	}
-	return 0
+	return 0, false
 }

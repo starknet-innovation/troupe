@@ -44,10 +44,16 @@ func agents() []Agent {
 	}
 }
 
+// host is a machine of 32 CPUs with these counters, 15 of 125 GiB of memory and 350 of 1843
+// GiB of disk in use.
+func host(busy, total uint64) Machine {
+	return Machine{Cores: 32, CPUBusy: busy, CPUTotal: total, MemoryUsed: 15 * gib, MemorySize: 125 * gib, DiskUsed: 350 * gib, DiskSize: 1843 * gib}
+}
+
 func model(width, height int, list []Agent) Model {
 	m := New(context.Background(), nil, time.Second)
 	next, _ := m.Update(tea.WindowSizeMsg{Width: width, Height: height})
-	next, _ = next.Update(snapshotMsg(Snapshot{Host: "host", Agents: list, MemoryFree: 109 * gib, DiskFree: 371 * gib,
+	next, _ = next.Update(snapshotMsg(Snapshot{Host: "host", Agents: list, Machine: host(0, 0),
 		At: time.Date(2026, 12, 21, 13, 42, 5, 0, time.UTC)}))
 	return next.(Model)
 }
@@ -79,7 +85,7 @@ func TestTheWideScreen(t *testing.T) {
 		"╭ Ada ─", "running · 3d 4h ╮", "Kit        helper 1.2.0 (ships Hermes 1.0.8)", "At boot    yes",
 		"CPU        0.42 of 4", "Memory     2.0 GiB of 8.0 GiB", "  25%", "Disk       12.0 GiB of 20.0 GiB", "  60%",
 		"Docker     10 GiB disk", "Services   model, slack-bot", "No keys    search",
-		"↑↓ select   q quit", "host: memory 109 GiB free · disk 371 GiB free"} {
+		"↑↓ select   q quit", "host: CPU - · memory 12% of 125 GiB · disk 19% of 1.8 TiB"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in\n%s", want, got)
 		}
@@ -280,5 +286,73 @@ func TestLongFieldsWrap(t *testing.T) {
 		if !strings.Contains(got, service) {
 			t.Errorf("missing %s in\n%s", service, got)
 		}
+	}
+}
+
+// The last line shows how much of the machine is in use. Its CPU figure is how far the kernel's
+// counters moved between two reads: unknown on the first, and after counters that stood still
+// or went backwards. The sizes go when the terminal has no room for them, then the whole part.
+func TestTheMachine(t *testing.T) {
+	last := func(m Model) string { lines := strings.Split(screen(m), "\n"); return lines[len(lines)-1] }
+	read := func(m Model, c Machine) Model {
+		next, _ := m.Update(snapshotMsg(Snapshot{Agents: agents(), Machine: c}))
+		return next.(Model)
+	}
+	m := read(New(context.Background(), nil, time.Second), host(1000, 4000))
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
+	m = next.(Model)
+	if got := last(m); !strings.Contains(got, "host: CPU - · memory 12% of 125 GiB") {
+		t.Fatalf("first read: %s", got)
+	}
+	m = read(m, host(1025, 4100))
+	if got := last(m); !strings.Contains(got, "host: CPU 25% of 32 · memory 12% of 125 GiB · disk 19% of 1.8 TiB ") {
+		t.Fatalf("second read: %s", got)
+	}
+	for name, c := range map[string]Machine{"stood still": host(1025, 4100), "backwards": host(10, 50), "busy backwards": host(1000, 4200), "unread": host(0, 0)} {
+		if got := last(read(m, c)); !strings.Contains(got, "host: CPU - · memory") {
+			t.Errorf("%s: %s", name, got)
+		}
+	}
+	// A read that failed is not the start of an interval either.
+	if got := last(read(read(m, host(0, 0)), host(2000, 5000))); !strings.Contains(got, "CPU - ·") {
+		t.Errorf("after an unread: %s", got)
+	}
+	// The form is chosen with every figure at its widest, so it holds from one read to the
+	// next: with sizes from 90 columns here, without from 80 (under 80 the keys are longer and
+	// it needs 75), and none below.
+	for width, want := range map[int]string{90: "· disk 19% of 1.8 TiB ", 89: "host: CPU 25% · memory 12% · disk 19% ", 80: "host: CPU 25% · memory 12% · disk 19% ",
+		75: "host: CPU 25% · memory 12% · disk 19% ", 74: " q quit" + strings.Repeat(" ", 42)} {
+		next, _ := m.Update(tea.WindowSizeMsg{Width: width, Height: 20})
+		if got := last(next.(Model)); !strings.HasSuffix(got, want) {
+			t.Errorf("%d columns: %q", width, got)
+		}
+		first := read(New(context.Background(), nil, time.Second), host(1, 2))
+		next, _ = first.Update(tea.WindowSizeMsg{Width: width, Height: 20})
+		if got := last(next.(Model)); strings.Contains(got, "GiB") != strings.Contains(want, "TiB") || strings.Contains(got, "host:") != strings.Contains(want, "disk") {
+			t.Errorf("%d columns, CPU unknown: another form: %q", width, got)
+		}
+	}
+	// A figure that could not be read is left out, and each one has the color of its level.
+	if got := last(read(m, Machine{CPUBusy: 1123, CPUTotal: 4200, DiskUsed: 9, DiskSize: 10})); !strings.Contains(got, "host: CPU 98% · disk 90% of 0 MiB ") {
+		t.Errorf("partial: %s", got)
+	}
+	for share, want := range map[float64]lipgloss.Style{0.744: green, 0.746: amber, 0.75: amber, 0.894: amber, 0.896: red, 0.9: red} {
+		if level(share).Render("x") != want.Render("x") {
+			t.Errorf("level %v", share)
+		}
+	}
+	raw := read(m, Machine{MemoryUsed: 95, MemorySize: 100, DiskUsed: 896, DiskSize: 1000}).machine(true, false)
+	if !strings.Contains(raw, red.Render("95%")) || !strings.Contains(raw, red.Render("90%")) {
+		t.Errorf("memory at 95%%, disk at 89.6%%: %q", raw)
+	}
+	// More in use than there is, or counters where busy outran the total, read as all of it.
+	if got := last(read(m, Machine{CPUBusy: 3000, CPUTotal: 4200, MemoryUsed: 9, MemorySize: 3, DiskUsed: 9, DiskSize: 3})); !strings.Contains(got, "CPU 100% · memory 100% of 0 MiB · disk 100% of 0 MiB") {
+		t.Errorf("over: %s", got)
+	}
+	if got := last(read(m, Machine{MemoryUsed: 1, MemorySize: 2})); strings.Contains(got, "disk") || !strings.Contains(got, "memory 50%") {
+		t.Errorf("no disk: %s", got)
+	}
+	if bytes(1843*gib) != "1.8 TiB" || bytes(1023*gib) != "1023 GiB" {
+		t.Errorf("%s %s", bytes(1843*gib), bytes(1023*gib))
 	}
 }

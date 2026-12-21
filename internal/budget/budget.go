@@ -44,6 +44,7 @@ type Host struct {
 	Cores      int
 	DiskFree   int64 // bytes free on the filesystem holding the VM disks
 	DiskSize   int64 // that filesystem's size
+	DiskUsed   int64 // bytes in use on it; with DiskFree, all a user can have (root's reserve is in neither)
 	DiskGrowth int64 // bytes the existing VM disks may still grow
 }
 
@@ -202,6 +203,7 @@ func Measure(p Paths) Host {
 	if syscall.Statfs(folder, &fs) == nil {
 		h.DiskFree = int64(fs.Bavail) * int64(fs.Bsize)
 		h.DiskSize = int64(fs.Blocks) * int64(fs.Bsize)
+		h.DiskUsed = (int64(fs.Blocks) - int64(fs.Bfree)) * int64(fs.Bsize)
 	}
 	h.DiskGrowth = growth(p.Home)
 	return h

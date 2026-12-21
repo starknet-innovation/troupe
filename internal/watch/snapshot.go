@@ -48,11 +48,21 @@ type Live struct {
 
 // Snapshot is everything one frame shows.
 type Snapshot struct {
-	Host   string
-	Agents []Agent
-	// MemoryFree and DiskFree are the machine's, in bytes; zero means unknown.
-	MemoryFree, DiskFree uint64
-	At                   time.Time
+	Host    string
+	Agents  []Agent
+	Machine Machine
+	At      time.Time
+}
+
+// Machine is the host's figures. A size of zero means the figure is unknown.
+type Machine struct {
+	Cores int
+	// CPUBusy and CPUTotal are the kernel's counters since boot, as read: the share of the
+	// CPUs in use is how far they moved between two reads, which the screen works out.
+	CPUBusy, CPUTotal      uint64
+	MemoryUsed, MemorySize uint64
+	// The disk is the filesystem that holds the VMs' disks.
+	DiskUsed, DiskSize uint64
 }
 
 // Source reads a Snapshot. It is called off the screen's loop, one call at a time.

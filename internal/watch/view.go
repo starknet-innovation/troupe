@@ -2,6 +2,7 @@ package watch
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -78,21 +79,63 @@ func (m Model) bottom() string {
 	case m.width < narrow:
 		keys = " ↑↓ select   enter open   q quit"
 	}
-	var host []string
-	if m.snap.MemoryFree > 0 {
-		host = append(host, "memory "+bytes(m.snap.MemoryFree)+" free")
+	// The host's figures with their sizes, else without, else not at all: the keys matter more.
+	// Which one fits is decided with every figure at its widest, so the line does not change
+	// its form from one read to the next as a figure gains or loses a digit.
+	for _, sized := range []bool{true, false} {
+		if lipgloss.Width(keys)+lipgloss.Width(m.machine(sized, true))+2 <= m.width {
+			return spread(dim.Render(keys), m.machine(sized, false), m.width)
+		}
 	}
-	if m.snap.DiskFree > 0 {
-		host = append(host, "disk "+bytes(m.snap.DiskFree)+" free")
+	return spread(dim.Render(keys), "", m.width)
+}
+
+// machine is the host's part of the last line: the share in use of its CPUs, its memory and
+// the disk that holds the VMs, each colored as a bar would be, with its size when sized. A
+// figure that could not be read is left out; the CPU's needs two reads and is "-" until then.
+// widest draws every share as 100%, for measuring.
+func (m Model) machine(sized, widest bool) string {
+	if !m.loaded {
+		return ""
 	}
-	right := ""
-	if len(host) > 0 {
-		right = "host: " + strings.Join(host, " · ") + " "
+	c := m.snap.Machine
+	figure := func(name string, share float64, size string) string {
+		if widest {
+			share = 1
+		}
+		if share < 0 {
+			return dim.Render(name + " -")
+		}
+		text := dim.Render(name+" ") + level(share).Render(fmt.Sprintf("%.0f%%", share*100))
+		if sized && size != "" {
+			text += dim.Render(" of " + size)
+		}
+		return text
 	}
-	if lipgloss.Width(keys)+lipgloss.Width(right)+2 > m.width {
-		right = "" // the keys matter more than the host's figures
+	cores := ""
+	if c.Cores > 0 {
+		cores = fmt.Sprint(c.Cores)
 	}
-	return spread(dim.Render(keys), dim.Render(right), m.width)
+	figures := []string{figure("CPU", m.cpu, cores)}
+	if c.MemorySize > 0 {
+		figures = append(figures, figure("memory", float64(min(c.MemoryUsed, c.MemorySize))/float64(c.MemorySize), bytes(c.MemorySize)))
+	}
+	if c.DiskSize > 0 {
+		figures = append(figures, figure("disk", float64(min(c.DiskUsed, c.DiskSize))/float64(c.DiskSize), bytes(c.DiskSize)))
+	}
+	return dim.Render("host: ") + strings.Join(figures, dim.Render(" · ")) + " "
+}
+
+// level is the color of a share in use: green, amber from 75%, red from 90%, by the percent
+// as it is printed (89.6% reads 90% and is red).
+func level(share float64) lipgloss.Style {
+	switch percent := math.Round(share * 100); {
+	case percent >= 90:
+		return red
+	case percent >= 75:
+		return amber
+	}
+	return green
 }
 
 // listWidth fits the longest name and its figure, within a third of a wide terminal.
@@ -215,7 +258,7 @@ func fields(name, value string, width int) []string {
 	return lines
 }
 
-// meter is a figure and its bar: green, amber from three quarters full, red from nine tenths.
+// meter is a figure and its bar, in the color of its level.
 // A size of zero is a figure msb did not report: it says so and draws no bar.
 func meter(name string, used, size uint64, width int) []string {
 	if size == 0 {
@@ -223,13 +266,7 @@ func meter(name string, used, size uint64, width int) []string {
 	}
 	used = min(used, size)
 	share := float64(used) / float64(size)
-	style := green
-	switch {
-	case share >= 0.9:
-		style = red
-	case share >= 0.75:
-		style = amber
-	}
+	style := level(share)
 	width = max(width-6, 4)
 	full := int(share*float64(width) + 0.5)
 	bar := style.Render(strings.Repeat("█", full)) + dim.Render(strings.Repeat("░", width-full))
@@ -333,7 +370,7 @@ func orNone(names []string) string {
 	return strings.Join(names, ", ")
 }
 
-// bytes is a size in the unit that reads best: 944 MiB, 2.1 GiB, 371 GiB.
+// bytes is a size in the unit that reads best: 944 MiB, 2.1 GiB, 371 GiB, 1.8 TiB.
 func bytes(n uint64) string {
 	const gib = 1 << 30
 	switch {
@@ -341,6 +378,8 @@ func bytes(n uint64) string {
 		return fmt.Sprintf("%d MiB", n>>20)
 	case n < 100*gib:
 		return fmt.Sprintf("%.1f GiB", float64(n)/gib)
+	case n >= 1024*gib:
+		return fmt.Sprintf("%.1f TiB", float64(n)/(1024*gib))
 	}
 	return fmt.Sprintf("%d GiB", n/gib)
 }

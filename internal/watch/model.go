@@ -28,6 +28,11 @@ type Model struct {
 	history  map[string][]float64
 	width    int
 	height   int
+	// cpu is the share of the machine's CPUs in use between the last two reads, negative while
+	// unknown; busy and total are the last read's counters, counted says there was one.
+	cpu         float64
+	busy, total uint64
+	counted     bool
 	// opened is the selected agent shown alone, on a terminal too narrow for both panes.
 	opened bool
 }
@@ -39,7 +44,7 @@ type tickMsg struct{}
 func New(ctx context.Context, source Source, interval time.Duration) Model {
 	// reading from the start: Init reads, and a tick that comes before that read ends must not
 	// start a second one.
-	return Model{ctx: ctx, source: source, interval: interval, history: map[string][]float64{}, reading: true}
+	return Model{ctx: ctx, source: source, interval: interval, history: map[string][]float64{}, reading: true, cpu: -1}
 }
 
 func (m Model) read() tea.Cmd {
@@ -95,6 +100,13 @@ func (m Model) took(s Snapshot) Model {
 	// The agents that run come first, each group in the order it was read (by name).
 	sort.SliceStable(s.Agents, func(i, j int) bool { return s.Agents[i].up() && !s.Agents[j].up() })
 	m.snap, m.loaded, m.reading = s, true, false
+	// Counters that stood still or went backwards (a read that failed, a counter that
+	// wrapped) say nothing about this interval.
+	m.cpu = -1
+	if c := s.Machine; m.counted && c.CPUTotal > m.total && c.CPUBusy >= m.busy {
+		m.cpu = min(float64(c.CPUBusy-m.busy)/float64(c.CPUTotal-m.total), 1)
+	}
+	m.busy, m.total, m.counted = s.Machine.CPUBusy, s.Machine.CPUTotal, s.Machine.CPUTotal > 0
 	history := map[string][]float64{}
 	for _, a := range s.Agents {
 		switch {
