@@ -83,7 +83,7 @@ func updateCommand(e env, args []string) int {
 	if err := installedHere(); err != nil {
 		return fail(e, err)
 	}
-	latest, err := latestRelease(e.ctx)
+	latest, err := latestRelease(e.ctx, releases)
 	if err != nil {
 		return fail(e, fmt.Errorf("could not read troupe's latest release: %v", err))
 	}
@@ -101,9 +101,10 @@ func updateCommand(e env, args []string) int {
 	return runInstaller(e, printer, "v"+latest)
 }
 
-// latestRelease is the newest release's version, read from where releases/latest redirects,
+// latestRelease is the version of the newest release at releases, a GitHub repository's
+// releases page, read from where its latest redirects,
 // without following it: no API, so no token and no rate limit.
-func latestRelease(ctx context.Context) (string, error) {
+func latestRelease(ctx context.Context, releases string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodHead, releases+"/latest", nil)
@@ -195,7 +196,7 @@ func releaseLine(ctx context.Context) doctor.Line {
 	if devBuild || !release.MatchString("v"+current) {
 		return doctor.Line{Name: "troupe", Level: doctor.OK, Message: "troupe " + current + ", a build from a checkout, not checked for releases"}
 	}
-	latest, err := latestRelease(ctx)
+	latest, err := latestRelease(ctx, releases)
 	if err != nil {
 		return doctor.Line{Name: "troupe", Level: doctor.Note, Message: fmt.Sprintf("could not check for a newer troupe: %v", err)}
 	}

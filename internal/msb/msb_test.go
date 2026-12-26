@@ -188,7 +188,7 @@ inspect) [ "$2" = ada ] && echo '{"config":{"resources":{"cpus":8,"memory_mib":1
 esac`)
 	got, err := r.Inventory(context.Background())
 	want := map[string]Record{
-		"ada": {Name: "ada", ID: "2026-01-02T03:04:05Z", Status: "running", Inspected: true, CPUs: 8, MemoryMiB: 12288,
+		"ada": {Name: "ada", ID: "2026-01-02T03:04:05Z", Status: "running", Image: "i", Inspected: true, CPUs: 8, MemoryMiB: 12288,
 			Secrets: []Secret{{Env: "PROVIDER_API_KEY", Hosts: []string{"api.example.com", "example.com"}}}},
 		"bob": {Name: "bob", ID: "2026-01-03T03:04:05Z", Status: "stopped", Inspected: true, CPUs: 2, MemoryMiB: 2048},
 	}

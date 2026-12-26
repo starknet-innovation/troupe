@@ -11,15 +11,20 @@ import (
 )
 
 var (
-	dim    = lipgloss.NewStyle().Faint(true)
-	bold   = lipgloss.NewStyle().Bold(true)
-	green  = lipgloss.NewStyle().Foreground(lipgloss.Green)
-	amber  = lipgloss.NewStyle().Foreground(lipgloss.Yellow)
-	red    = lipgloss.NewStyle().Foreground(lipgloss.Red)
-	chosen = lipgloss.NewStyle().Reverse(true)
+	dim   = lipgloss.NewStyle().Faint(true)
+	bold  = lipgloss.NewStyle().Bold(true)
+	green = lipgloss.NewStyle().Foreground(lipgloss.Green)
+	amber = lipgloss.NewStyle().Foreground(lipgloss.Yellow)
+	red   = lipgloss.NewStyle().Foreground(lipgloss.Red)
+	plain = lipgloss.NewStyle()
 )
 
-// View draws the whole terminal: a line on top, the panes, a line below.
+// Nothing on the screen moves as figures change: a figure's column is as wide as the widest it
+// can hold, whatever it holds now, and a problem goes to lines kept for it, never between two
+// rows. Only the terminal's size and the names and versions of the VMs and kits decide where
+// things are; those of an unusual length widen their column.
+
+// View draws the whole terminal.
 func (m Model) View() tea.View {
 	v := tea.NewView(strings.Join(m.lines(), "\n"))
 	v.AltScreen = true
@@ -27,30 +32,72 @@ func (m Model) View() tea.View {
 	return v
 }
 
-// lines is the screen, one string per terminal line, each exactly as wide as the terminal.
+// lines is the screen, one string per terminal line, each exactly as wide as the terminal: the
+// machine's name, the agents and Labs, then from the bottom up the host, the problems, the kits.
 func (m Model) lines() []string {
 	if m.width < 20 || m.height < 5 {
 		return []string{cut("troupe watch needs a larger terminal", max(m.width, 0))}
 	}
+	p := m.parts()
 	out := []string{m.top()}
-	body := m.height - 2
-	switch {
-	case !m.loaded:
-		out = append(out, box("Agents", "", []string{dim.Render("Reading the agents…")}, m.width, body)...)
-	case len(m.snap.Agents) == 0:
-		out = append(out, box("Agents", "", []string{"No agents yet. Create one with: troupe create"}, m.width, body)...)
-	case m.width < narrow && m.opened:
-		out = append(out, m.detail(m.width, body)...)
-	case m.width < narrow:
-		out = append(out, m.list(m.width, body)...)
-	default:
-		left := m.listWidth()
-		list, detail := m.list(left, body), m.detail(m.width-left, body)
-		for i := range list {
-			out = append(out, list[i]+detail[i])
-		}
+	if !m.loaded {
+		out = append(out, dim.Render(" Reading the agents…"))
+	} else {
+		l := m.layout()
+		out = append(out, l.header())
+		rows := m.rows(l)
+		out = append(out, rows[m.scroll:min(m.scroll+p.rows, len(rows))]...)
 	}
-	return append(out, m.bottom())
+	for len(out) < 2+p.rows {
+		out = append(out, "")
+	}
+	if p.kits {
+		out = append(out, m.kits()...)
+	}
+	if p.gap {
+		out = append(out, "")
+	}
+	out = append(append(out, m.problems(p.problems)...), m.bottom())
+	for i := range out {
+		out[i] = pad(out[i], m.width)
+	}
+	return out
+}
+
+// parts is how the terminal's height is shared out. The kits and then the room for problems
+// shrink before the agents have fewer than four lines.
+type parts struct {
+	rows, problems int
+	kits, gap      bool
+}
+
+func (m Model) parts() parts {
+	const least = 4
+	rest := m.height - 3 // the top line, the column names and the host
+	p := parts{problems: 3, gap: true, kits: m.snap.Kits != nil}
+	kits := 2 + len(m.snap.Kits)
+	if p.kits && rest-4-kits < least {
+		p.kits = false
+	}
+	if rest-4 < least {
+		p.problems, p.gap = 1, false
+	}
+	p.rows = rest - p.problems
+	if p.gap {
+		p.rows--
+	}
+	if p.kits {
+		p.rows -= kits
+	}
+	return p
+}
+
+// overflow is how many lines of the agents and Labs do not fit.
+func (m Model) overflow() int {
+	if !m.loaded || m.width < 20 || m.height < 5 {
+		return 0
+	}
+	return max(len(m.rows(m.layout()))-m.parts().rows, 0)
 }
 
 func (m Model) top() string {
@@ -71,59 +118,384 @@ func (m Model) top() string {
 	return spread(bold.Render(title), dim.Render(right), m.width)
 }
 
-func (m Model) bottom() string {
-	keys := " ↑↓ select   q quit"
-	switch {
-	case m.width < narrow && m.opened:
-		keys = " esc back   ↑↓ select   q quit"
-	case m.width < narrow:
-		keys = " ↑↓ select   enter open   q quit"
-	}
-	// The host's figures with their sizes, else without, else not at all: the keys matter more.
-	// Which one fits is decided with every figure at its widest, so the line does not change
-	// its form from one read to the next as a figure gains or loses a digit.
-	for _, sized := range []bool{true, false} {
-		if lipgloss.Width(keys)+lipgloss.Width(m.machine(sized, true))+2 <= m.width {
-			return spread(dim.Render(keys), m.machine(sized, false), m.width)
-		}
-	}
-	return spread(dim.Render(keys), "", m.width)
+// How a memory or a disk is drawn: "██░░  6.2/12G", "6.2/12G" or "52%".
+const (
+	bars = iota
+	sizes
+	percents
+)
+
+// layout is the table's columns: their widths, zero for one left out.
+type layout struct {
+	name, kit, version, state, cpu, memory, disk, docker int
+
+	figures, gap int
 }
 
+const (
+	sizeWidth = 8 // 99.9/99G, 999/999G, 1.5/1.8T
+	barWidth  = 4
+)
+
+// layout is the fullest form of the table the terminal has room for.
+func (m Model) layout() layout {
+	base := layout{name: 14, kit: 9, version: 8, state: 8, cpu: 4}
+	for _, rows := range [][]Agent{m.snap.Agents, m.snap.Labs} {
+		for _, a := range rows {
+			base.name = max(base.name, min(lipgloss.Width(a.Name), 24))
+			base.kit = max(base.kit, min(lipgloss.Width(a.Type), 16))
+			base.version = max(base.version, min(lipgloss.Width(a.Version), 14))
+		}
+	}
+	for _, k := range m.snap.Kits {
+		base.name = max(base.name, min(lipgloss.Width(k.Name), 24))
+		base.version = max(base.version, min(max(lipgloss.Width(k.Version), lipgloss.Width(k.Hermes)), 14))
+	}
+	base.kit = max(base.kit, base.version) // the kits' own version stands under it
+	base.version += 2                      // the arrow
+	form := func(figures, gap int, state, kit bool) layout {
+		l := base
+		l.figures, l.gap = figures, gap
+		switch figures {
+		case bars:
+			l.memory, l.disk, l.docker = barWidth+1+sizeWidth, barWidth+1+sizeWidth, barWidth+2+sizeWidth
+		case sizes:
+			l.memory, l.disk, l.docker = sizeWidth, sizeWidth, 1+sizeWidth
+		default:
+			l.memory, l.disk, l.docker = 4, 4, 5
+		}
+		if !state {
+			l.state = 0
+		}
+		if !kit {
+			l.kit = 0
+		}
+		return l
+	}
+	forms := []layout{form(bars, 2, true, true), form(sizes, 2, true, true), form(percents, 2, true, true),
+		form(percents, 1, true, true), form(percents, 1, false, true), form(percents, 1, false, false)}
+	for _, l := range forms {
+		if l.width() <= m.width {
+			return l
+		}
+	}
+	last := forms[len(forms)-1]
+	last.name = max(last.name-(last.width()-m.width), 6)
+	return last
+}
+
+func (l layout) widths() []int {
+	return []int{l.name, l.kit, l.version, l.state, l.cpu, l.memory, l.disk, l.docker}
+}
+
+func (l layout) width() int {
+	total := 1
+	for i, w := range l.widths() {
+		if w > 0 && i > 0 {
+			total += l.gap
+		}
+		total += w
+	}
+	return total
+}
+
+// line puts one cell in each column, leaving out the columns the layout has no room for.
+func (l layout) line(cells ...string) string {
+	var b strings.Builder
+	b.WriteString(" ")
+	for i, w := range l.widths() {
+		if w == 0 || i >= len(cells) {
+			continue
+		}
+		if i > 0 {
+			b.WriteString(strings.Repeat(" ", l.gap))
+		}
+		b.WriteString(pad(cells[i], w))
+	}
+	return b.String()
+}
+
+func (l layout) header() string {
+	memory, docker := "MEMORY", "DOCKER"
+	if l.figures == percents {
+		memory, docker = " MEM", " DOCK"
+	}
+	return dim.Render(l.line("AGENTS", "KIT", "VERSION", "STATE", " CPU", memory, "DISK", docker))
+}
+
+// rows is the agents, then the Labs, one line each.
+func (m Model) rows(l layout) []string {
+	var out []string
+	for _, a := range m.snap.Agents {
+		out = append(out, l.row(a))
+	}
+	switch {
+	case m.snap.Unlisted != "":
+		out = append(out, red.Render(cut(" The agents cannot be listed: "+m.snap.Unlisted, m.width)))
+	case len(m.snap.Agents) == 0:
+		out = append(out, dim.Render(cut(" No agents yet. Create one with: troupe create", m.width)))
+	}
+	if m.snap.Labs != nil {
+		out = append(out, "", dim.Render(" LABS"))
+		for _, a := range m.snap.Labs {
+			out = append(out, l.row(a))
+		}
+		if len(m.snap.Labs) == 0 {
+			out = append(out, dim.Render(" none"))
+		}
+	}
+	return out
+}
+
+func (l layout) row(a Agent) string {
+	style, state := plain, a.State
+	color := amber // starting, unknown, no VM, running outside its unit
+	switch a.State {
+	case Running:
+		color = green
+		if a.Live != nil && a.Live.Uptime > 0 {
+			state = "up " + uptime(a.Live.Uptime)
+		}
+	case Outside:
+		state = "no unit"
+	case Failed, Damaged:
+		color = red
+	case Stopped:
+		style, color = dim, dim
+	}
+	cells := []string{style.Render(cut(a.Name, l.name)), style.Render(cut(a.Type, max(l.kit, 1))),
+		arrow(a.Version, a.Newer, l.version, style), color.Render(cut(state, max(l.state, 1)))}
+	if f := a.Live; f != nil {
+		cpu := "   -"
+		if f.CPUs > 0 && f.CPU >= 0 { // false for a NaN too
+			share := min(f.CPU/float64(f.CPUs), 1)
+			cpu = level(share).Render(percent(share))
+		}
+		cells = append(cells, cpu, l.figure(f.MemoryUsed, f.MemoryLimit, ""), l.figure(f.DiskUsed, f.DiskSize, ""))
+		if f.Docker {
+			cells = append(cells, l.figure(f.DockerUsed, f.DockerSize, "~"))
+		} else {
+			cells = append(cells, dim.Render("none"))
+		}
+	} else if a.up() {
+		cells = append(cells, "   -", l.figure(0, 0, ""), l.figure(0, 0, ""), l.figure(0, 0, "~"))
+	}
+	return l.line(cells...)
+}
+
+// arrow is a version and the mark of a newer one, whose room is kept when there is none: width
+// counts it.
+func arrow(version string, newer bool, width int, style lipgloss.Style) string {
+	version = cut(version, width-2)
+	if newer {
+		return amber.Render(version + " ↑")
+	}
+	return style.Render(version)
+}
+
+// figure is how much of a size is in use, in the color of its level, with its numbers at the
+// right of their column. A size of zero is a figure that could not be read. about goes before
+// an estimate.
+func (l layout) figure(used, size uint64, about string) string {
+	width := sizeWidth + len(about)
+	if l.figures == percents {
+		width = 4 + len(about)
+	}
+	right := func(text string) string { return strings.Repeat(" ", max(width-lipgloss.Width(text), 0)) + text }
+	if size == 0 {
+		if l.figures == bars {
+			return strings.Repeat(" ", barWidth+1) + right("-")
+		}
+		return right("-")
+	}
+	used = min(used, size)
+	share := float64(used) / float64(size)
+	style := level(share)
+	// An estimate asks for a look and is never an alarm: a Docker disk's file keeps the size of
+	// the most it has held, so red would stay after the space was freed.
+	if about != "" && math.Round(share*100) >= 90 {
+		style = amber
+	}
+	switch l.figures {
+	case percents:
+		return style.Render(right(about + strings.TrimSpace(percent(share))))
+	case sizes:
+		return style.Render(right(about + of(used, size)))
+	}
+	full := int(share*barWidth + 0.5)
+	return style.Render(strings.Repeat("█", full)) + dim.Render(strings.Repeat("░", barWidth-full)) + " " + right(about+of(used, size))
+}
+
+// of is "6.2/12G": at most sizeWidth wide, under a thousand TiB.
+func of(used, size uint64) string {
+	const gib = 1 << 30
+	u, s := float64(used)/gib, float64(size)/gib
+	switch {
+	case math.Round(s) >= 1000 && math.Round(s/1024*10) >= 100:
+		return fmt.Sprintf("%.0f/%.0fT", u/1024, s/1024)
+	case math.Round(s) >= 1000:
+		return fmt.Sprintf("%.1f/%.1fT", u/1024, s/1024)
+	case math.Round(s) >= 100:
+		return fmt.Sprintf("%.0f/%.0fG", u, s)
+	case math.Round(s*10) < 100 && s != math.Trunc(s):
+		return fmt.Sprintf("%.1f/%.1fG", u, s)
+	}
+	return fmt.Sprintf("%.1f/%.0fG", u, s)
+}
+
+func percent(share float64) string { return fmt.Sprintf("%3.0f%%", share*100) }
+
+// kits is the published kits, under an empty line and their column names.
+func (m Model) kits() []string {
+	l := m.layout()
+	if l.kit == 0 { // its room is the version's
+		l.kit = l.version
+	}
+	latest := m.snap.LatestHermes
+	if latest == "" {
+		latest = "unknown"
+	}
+	names := l.line("KITS", "VERSION", "HERMES") + strings.Repeat(" ", l.gap)
+	// Without room for it the arrows still say which kits are behind.
+	for _, text := range []string{"latest Hermes ", "latest "} {
+		if lipgloss.Width(names+text)+max(lipgloss.Width(latest), len("unknown")) <= m.width {
+			names += text + latest
+			break
+		}
+	}
+	out := []string{"", dim.Render(names)}
+	known := func(version string) string {
+		if version == "" {
+			return "unknown"
+		}
+		return version
+	}
+	for _, k := range m.snap.Kits {
+		style := plain
+		if k.Version == "" {
+			style = dim
+		}
+		out = append(out, l.line(cut(k.Name, l.name), style.Render(cut(known(k.Version), l.kit)), arrow(known(k.Hermes), k.Newer, l.version, style)))
+	}
+	return out
+}
+
+// problems is what needs a look, in exactly n lines: the agents' first, then the others.
+func (m Model) problems(n int) []string {
+	var found []string
+	add := func(style lipgloss.Style, text string) {
+		found = append(found, style.Render(cut(" "+text, m.width)))
+	}
+	for _, a := range m.snap.Agents {
+		switch a.State {
+		case Damaged:
+			add(red, a.Name+": troupe cannot read this agent: "+a.Reason)
+		case Failed:
+			add(red, a.Name+": its unit failed")
+		}
+	}
+	for _, a := range m.snap.Agents {
+		switch a.State {
+		case Outside:
+			add(amber, a.Name+": running outside its unit")
+		case "no VM":
+			add(amber, a.Name+": has no VM")
+		}
+	}
+	for _, notice := range m.snap.Notices {
+		add(amber, notice)
+	}
+	if len(found) > n {
+		more := fmt.Sprintf("and %d more", len(found)-n+1)
+		if n == 1 {
+			more = count(len(found), "problem")
+		}
+		found = append(found[:n-1], amber.Render(" "+more))
+	}
+	for len(found) < n {
+		found = append(found, "")
+	}
+	return found
+}
+
+// bottom is the keys and the host's figures, in the fullest form there is room for. That is
+// decided with every figure at its widest, so the form does not change from one read to the next.
+func (m Model) bottom() string {
+	keys := " q quit"
+	if m.overflow() > 0 {
+		keys += "  ↑↓ scroll"
+	}
+	for form := hostSized; form <= hostShort; form++ {
+		room := lipgloss.Width(" q quit  ↑↓ scroll")
+		if form == hostShort {
+			room, keys = len(" q quit"), " q quit"
+		}
+		if host := m.machine(form); room+lipgloss.Width(host)+1 <= m.width {
+			return spread(dim.Render(keys), host, m.width)
+		}
+	}
+	return dim.Render(" q quit")
+}
+
+const (
+	hostSized = iota
+	hostPlain
+	hostShort
+)
+
 // machine is the host's part of the last line: the share in use of its CPUs, its memory and
-// the disk that holds the VMs, each colored as a bar would be, with its size when sized. A
-// figure that could not be read is left out; the CPU's needs two reads and is "-" until then.
-// widest draws every share as 100%, for measuring.
-func (m Model) machine(sized, widest bool) string {
+// the disk that holds the VMs, each colored as a row's would be, and its temperatures. Every
+// number has room for its widest. A figure the machine never gave is left out, one it no longer
+// gives is "-", and so is the CPU's until its second read.
+func (m Model) machine(form int) string {
 	if !m.loaded {
 		return ""
 	}
 	c := m.snap.Machine
-	figure := func(name string, share float64, size string) string {
-		if widest {
-			share = 1
+	share := func(name string, used float64, size string) string {
+		text := dim.Render(name+" ") + dim.Render("   -")
+		if used >= 0 {
+			text = dim.Render(name+" ") + level(used).Render(percent(used))
 		}
-		if share < 0 {
-			return dim.Render(name + " -")
-		}
-		text := dim.Render(name+" ") + level(share).Render(fmt.Sprintf("%.0f%%", share*100))
-		if sized && size != "" {
+		if form == hostSized && size != "" {
 			text += dim.Render(" of " + size)
 		}
 		return text
 	}
-	cores := ""
-	if c.Cores > 0 {
-		cores = fmt.Sprint(c.Cores)
+	cpu := share("CPU", m.cpu, "")
+	if c.CPUTemp.C != 0 {
+		cpu += " " + degrees(c.CPUTemp)
 	}
-	figures := []string{figure("CPU", m.cpu, cores)}
+	figures := []string{cpu}
+	memory, separator := "memory", dim.Render(" · ")
+	if form == hostShort {
+		memory, separator = "mem", " "
+	}
 	if c.MemorySize > 0 {
-		figures = append(figures, figure("memory", float64(min(c.MemoryUsed, c.MemorySize))/float64(c.MemorySize), bytes(c.MemorySize)))
+		figures = append(figures, share(memory, m.memory, bytes(c.MemorySize)))
 	}
 	if c.DiskSize > 0 {
-		figures = append(figures, figure("disk", float64(min(c.DiskUsed, c.DiskSize))/float64(c.DiskSize), bytes(c.DiskSize)))
+		figures = append(figures, share("disk", m.disk, bytes(c.DiskSize)))
 	}
-	return dim.Render("host: ") + strings.Join(figures, dim.Render(" · ")) + " "
+	if c.NVMeTemp.C != 0 && form != hostShort {
+		figures = append(figures, dim.Render("NVMe ")+degrees(c.NVMeTemp))
+	}
+	text := strings.Join(figures, separator) + " "
+	if form == hostSized {
+		text = dim.Render("host: ") + text
+	}
+	return text
+}
+
+// degrees is a temperature, amber from the limit its device declares. Below zero is unknown.
+func degrees(t Temp) string {
+	switch {
+	case t.C < 0:
+		return dim.Render("  -  ")
+	case t.Warn > 0 && t.C >= t.Warn:
+		return amber.Render(fmt.Sprintf("%3.0f°C", t.C))
+	}
+	return fmt.Sprintf("%3.0f°C", t.C)
 }
 
 // level is the color of a share in use: green, amber from 75%, red from 90%, by the percent
@@ -136,187 +508,6 @@ func level(share float64) lipgloss.Style {
 		return amber
 	}
 	return green
-}
-
-// listWidth fits the longest name and its figure, within a third of a wide terminal.
-func (m Model) listWidth() int {
-	longest := 0
-	for _, a := range m.snap.Agents {
-		longest = max(longest, lipgloss.Width(a.Display))
-	}
-	return min(max(longest+18, 26), max(m.width/3, 26))
-}
-
-func (m Model) list(width, height int) []string {
-	inner, rows := width-4, height-2
-	// The window of rows that holds the selection.
-	first := 0
-	if i := m.index(); i >= rows {
-		first = i - rows + 1
-	}
-	var lines []string
-	for i := first; i < len(m.snap.Agents) && len(lines) < rows; i++ {
-		a := m.snap.Agents[i]
-		mark, style := mark(a)
-		// A VM that runs shows its CPU, whatever its state is called: the mark and the detail
-		// say the rest. The name keeps its room; a long state is what gets cut.
-		figure := a.State
-		if a.Live != nil {
-			figure = fmt.Sprintf("%.2f CPU", a.Live.CPU)
-		}
-		figure = cut(figure, max(inner-2-min(lipgloss.Width(a.Display), inner/2)-1, 4))
-		name := cut(a.Display, max(inner-2-lipgloss.Width(figure)-1, 4))
-		line := spread(mark+" "+name, figure, inner)
-		switch {
-		case a.Name == m.selected:
-			line = chosen.Render(line)
-		case a.State == Running:
-			line = style.Render(mark) + strings.TrimPrefix(line, mark)
-		default:
-			line = style.Render(line) // dimmed when stopped, red when failed or damaged
-		}
-		lines = append(lines, line)
-	}
-	return box("Agents", "", lines, width, height)
-}
-
-// mark is an agent's sign in the list, and the color its state has everywhere.
-func mark(a Agent) (string, lipgloss.Style) {
-	switch a.State {
-	case Running:
-		return "●", green
-	case Failed, Damaged:
-		return "✕", red
-	case Stopped, "no VM":
-		return "○", dim
-	}
-	return "◐", amber // starting, unknown, running outside its unit
-}
-
-func (m Model) detail(width, height int) []string {
-	i := m.index()
-	if i < 0 {
-		return box("", "", nil, width, height)
-	}
-	a := m.snap.Agents[i]
-	inner := width - 4
-	_, style := mark(a)
-	state := a.State
-	if a.Live != nil && a.Live.Uptime > 0 {
-		state += " · " + uptime(a.Live.Uptime)
-	}
-	if a.State == Damaged {
-		lines := []string{red.Render("troupe cannot read this agent:"), ""}
-		lines = append(lines, wrap(a.Reason, inner)...)
-		return box(a.Display, style.Render(state), lines, width, height)
-	}
-	kit := a.Kit
-	if a.Hermes != "" {
-		kit += " (ships Hermes " + a.Hermes + ")"
-	}
-	boot := "no"
-	if a.AtBoot {
-		boot = "yes"
-	}
-	lines := []string{field("Kit", kit), field("Created", a.Created), field("At boot", boot), ""}
-	graph := max(inner-11, 4)
-	if l := a.Live; l != nil {
-		lines = append(lines, field("CPU", fmt.Sprintf("%.2f of %d", l.CPU, l.CPUs)),
-			field("", green.Render(spark(m.history[a.Name], graph))))
-		lines = append(lines, meter("Memory", l.MemoryUsed, l.MemoryLimit, graph)...)
-		lines = append(lines, meter("Disk", l.DiskUsed, l.DiskSize, graph)...)
-	} else {
-		lines = append(lines, field("CPUs", fmt.Sprint(a.CPUs)), field("Memory", fmt.Sprintf("%d GiB", a.MemoryGiB)),
-			field("Disk", fmt.Sprintf("%d GiB", a.RootGiB)))
-	}
-	docker := "none"
-	if a.DockerGiB > 0 {
-		docker = fmt.Sprintf("%d GiB disk", a.DockerGiB)
-	}
-	lines = append(lines, field("Docker", docker), "")
-	lines = append(lines, fields("Services", orNone(a.Services), inner)...)
-	if len(a.NoKeys) > 0 {
-		lines = append(lines, fields("No keys", strings.Join(a.NoKeys, ", "), inner)...)
-	}
-	return box(a.Display, style.Render(state), lines, width, height)
-}
-
-func field(name, value string) string {
-	return dim.Render(fmt.Sprintf("%-10s", name)) + " " + value
-}
-
-// fields is a field whose value may need more than one line: the further lines sit under the
-// value, so a long list of services is shown whole.
-func fields(name, value string, width int) []string {
-	var lines []string
-	for i, part := range wrap(value, width-11) {
-		if i > 0 {
-			name = ""
-		}
-		lines = append(lines, field(name, part))
-	}
-	return lines
-}
-
-// meter is a figure and its bar, in the color of its level.
-// A size of zero is a figure msb did not report: it says so and draws no bar.
-func meter(name string, used, size uint64, width int) []string {
-	if size == 0 {
-		return []string{field(name, "-")}
-	}
-	used = min(used, size)
-	share := float64(used) / float64(size)
-	style := level(share)
-	width = max(width-6, 4)
-	full := int(share*float64(width) + 0.5)
-	bar := style.Render(strings.Repeat("█", full)) + dim.Render(strings.Repeat("░", width-full))
-	return []string{field(name, bytes(used)+" of "+bytes(size)), field("", fmt.Sprintf("%s %4.0f%%", bar, share*100))}
-}
-
-// spark draws the last width shares (0 to 1), the newest on the right.
-func spark(shares []float64, width int) string {
-	const levels = "▁▂▃▄▅▆▇█"
-	if len(shares) > width {
-		shares = shares[len(shares)-width:]
-	}
-	var b strings.Builder
-	b.WriteString(strings.Repeat(" ", width-len(shares)))
-	for _, share := range shares {
-		level := 0
-		if share > 0 { // false for a NaN, which would index out of range
-			level = int(min(share, 1) * 7.999)
-		}
-		b.WriteString(string([]rune(levels)[level]))
-	}
-	return b.String()
-}
-
-// box frames lines in width by height, with a title on its top edge and a note on the right
-// of it. Lines past the height are dropped; every returned line is width wide.
-func box(title, note string, lines []string, width, height int) []string {
-	inner := width - 4
-	// A note that leaves no room for the title is dropped: the title says whose pane it is.
-	if lipgloss.Width(note)+12 > inner {
-		note = ""
-	}
-	head := "╭"
-	if title != "" {
-		head += " " + bold.Render(cut(title, max(inner-lipgloss.Width(note)-3, 4))) + " "
-	}
-	tail := "╮"
-	if note != "" {
-		tail = " " + note + " ╮"
-	}
-	fill := max(width-lipgloss.Width(head)-lipgloss.Width(tail), 0)
-	out := []string{pad(head+strings.Repeat("─", fill)+tail, width)}
-	for i := 0; i < height-2; i++ {
-		line := ""
-		if i < len(lines) {
-			line = lines[i]
-		}
-		out = append(out, "│ "+pad(line, inner)+" │")
-	}
-	return append(out, "╰"+strings.Repeat("─", max(width-2, 0))+"╯")
 }
 
 // spread puts left and right at the two ends of width.
@@ -348,26 +539,11 @@ func cut(text string, width int) string {
 	return string(runes) + "…"
 }
 
-func wrap(text string, width int) []string {
-	lines := strings.Split(lipgloss.Wrap(text, max(width, 10), " /"), "\n")
-	for i := range lines {
-		lines[i] = strings.TrimSpace(lines[i])
-	}
-	return lines
-}
-
 func count(n int, noun string) string {
 	if n == 1 {
 		return "1 " + noun
 	}
 	return fmt.Sprintf("%d %ss", n, noun)
-}
-
-func orNone(names []string) string {
-	if len(names) == 0 {
-		return "none"
-	}
-	return strings.Join(names, ", ")
 }
 
 // bytes is a size in the unit that reads best: 944 MiB, 2.1 GiB, 371 GiB, 1.8 TiB.
@@ -384,12 +560,13 @@ func bytes(n uint64) string {
 	return fmt.Sprintf("%d GiB", n/gib)
 }
 
+// uptime is a duration in its largest unit, at most four columns wide under 1000 days.
 func uptime(d time.Duration) string {
 	switch {
 	case d >= 24*time.Hour:
-		return fmt.Sprintf("%dd %dh", d/(24*time.Hour), d%(24*time.Hour)/time.Hour)
+		return fmt.Sprintf("%dd", d/(24*time.Hour))
 	case d >= time.Hour:
-		return fmt.Sprintf("%dh %dm", d/time.Hour, d%time.Hour/time.Minute)
+		return fmt.Sprintf("%dh", d/time.Hour)
 	case d >= time.Minute:
 		return fmt.Sprintf("%dm", d/time.Minute)
 	}

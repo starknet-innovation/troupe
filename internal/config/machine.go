@@ -167,6 +167,9 @@ func readRaw() (map[string]any, error) {
 			return nil, fmt.Errorf("%s: %s is retired: %s; run troupe config unset %s", MachinePath(), key, why, key)
 		}
 		setting, err := lookup(key)
+		if err != nil && key == watchKits {
+			continue // the dev build's: a release leaves it as it is
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", MachinePath(), err)
 		}
@@ -277,6 +280,10 @@ func Set(key, text string) error {
 	values[key] = value
 	return write(values)
 }
+
+// watchKits is a setting only the dev build has. A release reads the same file, so it knows the
+// name to pass over it.
+const watchKits = "watch-kits"
 
 // retired settings: a file may still hold one, which only unset accepts.
 var retired = map[string]string{

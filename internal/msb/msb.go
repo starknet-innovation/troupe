@@ -19,6 +19,8 @@ type Record struct {
 	ID string
 	// Status is "running" or "stopped"; a VM whose process died is stopped.
 	Status string
+	// Image is the image the VM was made from, as msb ls names it; "" when it names none.
+	Image string
 	// Inspected is false when msb inspect failed for this VM: it is listed, its sizes and
 	// secrets are unknown, and the other VMs are read all the same.
 	Inspected bool
@@ -78,6 +80,7 @@ func (r Runner) List(ctx context.Context) (map[string]Record, error) {
 		Name      string `json:"name"`
 		Status    string `json:"status"`
 		CreatedAt string `json:"created_at"`
+		Image     string `json:"image"`
 	}
 	if err := json.Unmarshal(out, &listed); err != nil || listed == nil {
 		return nil, ErrInventory
@@ -87,7 +90,7 @@ func (r Runner) List(ctx context.Context) (map[string]Record, error) {
 		if _, taken := records[l.Name]; taken || l.Name == "" || l.CreatedAt == "" {
 			return nil, fmt.Errorf("%w: msb lists a VM twice or without a name", ErrInventory)
 		}
-		record := Record{Name: l.Name, ID: l.CreatedAt, Status: "stopped"}
+		record := Record{Name: l.Name, ID: l.CreatedAt, Status: "stopped", Image: l.Image}
 		if l.Status == "Running" {
 			record.Status = "running"
 		}

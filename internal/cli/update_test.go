@@ -48,15 +48,15 @@ func fakeReleases(t *testing.T, latest, exit string) (record string) {
 
 func TestLatestReleaseReadsTheRedirect(t *testing.T) {
 	fakeReleases(t, "v0.3.0", "0")
-	if v, err := latestRelease(context.Background()); err != nil || v != "0.3.0" {
+	if v, err := latestRelease(context.Background(), releases); err != nil || v != "0.3.0" {
 		t.Fatalf("%q %v", v, err)
 	}
 	fakeReleases(t, "nightly", "0")
-	if _, err := latestRelease(context.Background()); err == nil {
+	if _, err := latestRelease(context.Background(), releases); err == nil {
 		t.Fatal("a tag that is no release passed")
 	}
 	fakeReleases(t, "", "0")
-	if _, err := latestRelease(context.Background()); err == nil {
+	if _, err := latestRelease(context.Background(), releases); err == nil {
 		t.Fatal("no redirect passed")
 	}
 }

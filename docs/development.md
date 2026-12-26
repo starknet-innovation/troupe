@@ -24,6 +24,16 @@ are listed in `embed_dev.go` (the rest in `embed.go`).
 | `troupe harvest AGENT` | Read only collection of the agent's own skill edits, before a reset, reseed or upgrade replaces them; it prints where they are and the next step (blend them into the kit by hand or with an LLM, then reseed or upgrade); an agent's seeds are its pinned kit's. |
 | `troupe budget check --name NAME --cpu N --memory GiB --disk GiB [--count N]` | Whether this machine has room for a new VM (or `--count` of them at once), counted as `create` counts a new agent: exit 0 when it fits, 3 when over budget (with the figures; the caller decides), 1 when it can never fit or the check could not run. Never asks; other tools (such as a Lab's) call it before creating a VM of their own. |
 
+`troupe watch` also shows, in the dev build, what a maintainer follows: the VMs that are no agents
+(the Labs), temperatures, failed systemd units, a newer microsandbox upstream, and the published
+kits against the newest Hermes. troupe itself names no kit, so tell it which ones to follow:
+
+```bash
+troupe config set watch-kits helper,writer
+```
+
+It asks the registry (through your Docker login) and GitHub, beside the screen; nothing runs in a VM.
+
 ## A kit's source folder
 
 `troupe kit label DIR` reads a kit's source folder; [`examples/kit`](../examples/kit) is one:

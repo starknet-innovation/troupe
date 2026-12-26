@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -222,20 +223,44 @@ func decodeForError(reference string, err error) error {
 	return fmt.Errorf("%s: its troupe label: %w", reference, err)
 }
 
+// labels are the labels of the image at reference, read from the registry without pulling it.
+func (d Docker) labels(ctx context.Context, reference string) (map[string]string, error) {
+	out := &capped{limit: 4 * labelLimit}
+	if _, err := d.run(ctx, time.Minute, out, "buildx", "imagetools", "inspect", reference, "--format",
+		"{{json .Image.Config.Labels}}"); err != nil {
+		return nil, err
+	}
+	var labels map[string]string
+	if out.over || json.Unmarshal(out.buf.Bytes(), &labels) != nil {
+		return nil, fmt.Errorf("%s: unreadable image labels", reference)
+	}
+	return labels, nil
+}
+
+// Latest is the newest published version of the kit at repository (REGISTRY/TYPE) and the
+// Hermes it ships, as its labels say, without pulling it: for display only, as Describe is.
+func (d Docker) Latest(ctx context.Context, repository string) (Image, error) {
+	labels, err := d.labels(ctx, repository+":latest")
+	if err != nil {
+		return Image{}, err
+	}
+	img := Image{Type: path.Base(repository), Version: labels["org.opencontainers.image.version"], Hermes: labels["org.host.hermes.version"]}
+	if !semver.MatchString(img.Version) || !semver.MatchString(img.Hermes) {
+		return Image{}, fmt.Errorf("%s:latest: no version labels", repository)
+	}
+	img.Reference = repository + ":" + img.Version
+	return img, nil
+}
+
 // Describe reads a kit's label and its one line description from the registry, without pulling
 // the kit: enough for help. create never trusts this read: it reads the label again from the
 // image it pinned and pulled.
 func (d Docker) Describe(ctx context.Context, reference string) (Kit, string, error) {
-	out := &capped{limit: 4 * labelLimit}
-	if _, err := d.run(ctx, time.Minute, out, "buildx", "imagetools", "inspect", reference, "--format",
-		"{{json .Image.Config.Labels}}"); errors.Is(err, ErrMissing) {
+	labels, err := d.labels(ctx, reference)
+	if errors.Is(err, ErrMissing) {
 		return Kit{}, "", errors.New("the registry holds no such kit: check the type's name")
 	} else if err != nil {
 		return Kit{}, "", err
-	}
-	var labels map[string]string
-	if out.over || json.Unmarshal(out.buf.Bytes(), &labels) != nil {
-		return Kit{}, "", fmt.Errorf("%s: unreadable image labels", reference)
 	}
 	k, err := decodeFor(reference, labels[LabelName])
 	if err != nil {

@@ -56,23 +56,25 @@ func TestWatchSnapshot(t *testing.T) {
 	}
 	statPath = filepath.Join(h, "stat")
 
-	s := env{ctx: context.Background()}.snapshot(context.Background())
+	s := env{ctx: context.Background()}.snapshot(context.Background(), nil)
 	if len(s.Agents) != 2 || s.Agents[0].Name != "broken" || s.Agents[0].State != "damaged" || s.Agents[0].Reason != "agent.json: malformed" {
 		t.Fatalf("%+v", s.Agents)
 	}
-	// The CPUs are the kernel's count, not the runtime's 16; busy leaves out idle and iowait
-	// and the guest times, which are in user and nice already.
-	if want := (watch.Machine{Cores: 2, CPUBusy: 1000 + 20 + 300 + 6 + 70 + 8, CPUTotal: 1000 + 20 + 300 + 40000 + 500 + 6 + 70 + 8,
+	// Busy leaves out idle and iowait and the guest times, which are in user and nice already.
+	if want := (watch.Machine{CPUBusy: 1000 + 20 + 300 + 6 + 70 + 8, CPUTotal: 1000 + 20 + 300 + 40000 + 500 + 6 + 70 + 8,
 		MemoryUsed: 6144 << 10, MemorySize: 8192 << 10, DiskUsed: 700, DiskSize: 950}); s.Machine != want {
 		t.Fatalf("%+v", s.Machine)
 	}
 	j := s.Agents[1]
-	if j.Name != "jane" || j.Display != "Jane" || j.State != "running" || !j.AtBoot || j.Kit != "hermes 1.2.0" || j.Hermes != "0.22.2" ||
-		j.CPUs != 4 || j.DockerGiB != 10 || strings.Join(j.Services, " ") != "model slack-bot" || strings.Join(j.NoKeys, " ") != "search" {
+	if j.Name != "Jane" || j.State != "running" || j.Type != "hermes" || j.Version != "1.2.0" || j.Newer {
 		t.Fatalf("%+v", j)
 	}
+	// Without what a build adds there are no Labs, kits, notices or temperatures.
+	if s.Labs != nil || s.Kits != nil || s.Notices != nil || s.LatestHermes != "" {
+		t.Fatalf("%+v", s)
+	}
 	if l := j.Live; l == nil || l.CPU != 1.5 || l.CPUs != 4 || l.MemoryUsed != 2<<30 || l.MemoryLimit != 6<<30 || l.DiskUsed != 1<<30 ||
-		l.DiskSize != 50<<30 || l.Uptime.Seconds() != 90.5 {
+		l.DiskSize != 50<<30 || l.Uptime.Seconds() != 90.5 || !l.Docker || l.DockerSize != 0 {
 		t.Fatalf("%+v", j.Live)
 	}
 	if calls := msbCalls(bin); calls != "msb ls --format json\nmsb metrics --format json\n" {
@@ -85,18 +87,31 @@ func TestWatchSnapshot(t *testing.T) {
 		t.Fatalf("left %v", logs)
 	}
 
+	// The Docker disk is read from its file, against the size in the record. A second disk makes
+	// it unknown again.
+	diskFile(t, h, "jane", "aaaa", 9<<30)
+	if l := (env{ctx: context.Background()}).snapshot(context.Background(), nil).Agents[1].Live; !l.Docker || l.DockerSize != 10<<30 || l.DockerUsed != 1<<20 {
+		t.Fatalf("%+v", l)
+	}
+	diskFile(t, h, "jane", "bbbb", 1<<30)
+	if l := (env{ctx: context.Background()}).snapshot(context.Background(), nil).Agents[1].Live; !l.Docker || l.DockerSize != 0 {
+		t.Fatalf("%+v", l)
+	}
+
 	// msb's metrics unreadable, or a VM that is not running: the agent is shown without them.
 	os.WriteFile(filepath.Join(bin, "metrics.json"), []byte("nonsense"), 0o644)
-	if s := (env{ctx: context.Background()}).snapshot(context.Background()); len(s.Agents) != 2 || s.Agents[1].Live != nil || s.Agents[1].State != "running" {
+	if s := (env{ctx: context.Background()}).snapshot(context.Background(), nil); len(s.Agents) != 2 || s.Agents[1].Live != nil || s.Agents[1].State != "running" {
 		t.Fatalf("%+v", s.Agents)
 	}
 	os.WriteFile(filepath.Join(bin, "metrics.json"), []byte(`[{"name":"jane","cpu_percent":1,"cpus":4,"memory_limit_bytes":9}]`), 0o644)
 	vm(bin, "Stopped")
-	if s := (env{ctx: context.Background()}).snapshot(context.Background()); s.Agents[1].Live != nil {
+	if s := (env{ctx: context.Background()}).snapshot(context.Background(), nil); s.Agents[1].Live != nil {
 		t.Fatalf("%+v", s.Agents[1])
 	}
 	// A machine out of memory has none available, which is all of it in use.
-	machine := func() watch.Machine { return (env{ctx: context.Background()}).snapshot(context.Background()).Machine }
+	machine := func() watch.Machine {
+		return (env{ctx: context.Background()}).snapshot(context.Background(), nil).Machine
+	}
 	os.WriteFile(filepath.Join(h, "meminfo"), []byte("MemTotal: 8192 kB\nMemAvailable: 0 kB\n"), 0o644)
 	if c := machine(); c.MemoryUsed != 8192<<10 || c.MemorySize != 8192<<10 {
 		t.Fatalf("%+v", c)
@@ -115,7 +130,7 @@ func TestWatchSnapshot(t *testing.T) {
 	}
 	for _, stat := range []string{"cpu  1 2 3\n", "cpu0 1 2 3 4 5 6 7 8 9 10\n", "cpu 1 2 3 4 5 6 7 x 9 10\n", "cpu 1 2 3 4 5 6 7 72057594037927937 9 10\n", ""} {
 		os.WriteFile(filepath.Join(h, "stat"), []byte(stat), 0o644)
-		if c := machine(); c.Cores != 0 || c.CPUTotal != 0 || c.CPUBusy != 0 {
+		if c := machine(); c.CPUTotal != 0 || c.CPUBusy != 0 {
 			t.Fatalf("%q: %+v", stat, c)
 		}
 	}
@@ -123,4 +138,27 @@ func TestWatchSnapshot(t *testing.T) {
 	if c := machine(); c.CPUTotal != 0 {
 		t.Fatalf("%+v", c)
 	}
+}
+
+// diskFile makes the file of a VM's disk where msb keeps it: size long, 1 MiB of it written.
+func diskFile(t *testing.T, h, name, id string, size int64) {
+	t.Helper()
+	folder := filepath.Join(h, ".troupe/msb/sandboxes", name, "owned-volumes", id)
+	os.MkdirAll(folder, 0o700)
+	file, err := os.Create(filepath.Join(folder, "disk.raw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	data := make([]byte, 1<<20)
+	for i := range data {
+		data[i] = 1
+	}
+	if _, err := file.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	file.Sync() // the blocks are counted once written
 }

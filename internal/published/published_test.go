@@ -542,6 +542,26 @@ func TestDescribeReadsTheRegistrysLabels(t *testing.T) {
 	}
 }
 
+// Latest reads a kit's version and the Hermes it ships from the registry's labels, without a
+// pull, and takes nothing that is no version.
+func TestLatestReadsTheVersionsWithoutAPull(t *testing.T) {
+	f := newFake(t)
+	f.set("labels", `{"org.opencontainers.image.version":"1.3.0","org.host.hermes.version":"0.23.0"}`)
+	img, err := f.docker().Latest(context.Background(), repository)
+	if err != nil || img != (Image{Type: "hermes", Version: "1.3.0", Hermes: "0.23.0", Reference: repository + ":1.3.0"}) {
+		t.Fatalf("%+v, %v", img, err)
+	}
+	if strings.Contains(f.calls(), "pull") || !strings.Contains(f.calls(), "buildx imagetools inspect "+repository+":latest") {
+		t.Fatalf("calls:\n%s", f.calls())
+	}
+	for _, labels := range []string{`{"org.opencontainers.image.version":"1.3.0"}`, `{"org.opencontainers.image.version":"new","org.host.hermes.version":"0.23.0"}`, `null`, `no`} {
+		f.set("labels", labels)
+		if img, err := f.docker().Latest(context.Background(), repository); err == nil {
+			t.Errorf("%s: %+v", labels, img)
+		}
+	}
+}
+
 // LoggedIn asks Docker itself whether it holds a login the registry accepts.
 func TestLoggedInAsksDocker(t *testing.T) {
 	f := newFake(t)
